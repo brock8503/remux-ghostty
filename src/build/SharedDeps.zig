@@ -583,7 +583,8 @@ pub fn add(
         // This is LGPL but since our source code is open source we are
         // in compliance with the LGPL since end users can modify this
         // build script to replace the bundled libintl with their own.
-        if (b.lazyDependency("libintl", .{
+        // With i18n off nothing calls it, so leave it out entirely.
+        if (!self.config.i18n) {} else if (b.lazyDependency("libintl", .{
             .target = target,
             .optimize = optimize,
         })) |libintl_dep| {
