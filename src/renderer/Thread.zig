@@ -418,6 +418,11 @@ fn drainMailbox(self: *Thread) !void {
 
             .resize => |v| self.renderer.setScreenSize(v),
 
+            .bottom_overscan_rows => |v| {
+                self.renderer.setBottomOverscanRows(v);
+                self.renderer.markDirty();
+            },
+
             .change_config => |config| {
                 defer config.alloc.destroy(config.thread);
                 defer config.alloc.destroy(config.impl);

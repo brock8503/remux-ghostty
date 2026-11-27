@@ -41,6 +41,8 @@ padding_balance: sizepkg.PaddingBalance,
 /// synchronized by Shared.mutex.
 visible: std.atomic.Value(bool),
 focused: bool,
+/// Presentation rows drawn below the canonical grid. See `setBottomOverscanRows`.
+bottom_overscan_rows: u16 = 0,
 
 /// Synchronous admission boundary for already encoded terminal input. The
 /// callback borrows `data` only until it returns and must copy or enqueue it
@@ -373,6 +375,16 @@ pub fn resize(self: *TerminalSurface, screen: rendererpkg.ScreenSize) !void {
 
     try self.queueAndWake(.{ .resize = size });
     self.size = size;
+}
+
+/// Draw `rows` presentation rows below the canonical grid, for a host that
+/// lays its own chrome over the bottom of the surface. While scrolled back
+/// they show the history below the viewport; at the bottom they stay blank.
+/// The canonical terminal geometry is unchanged.
+pub fn setBottomOverscanRows(self: *TerminalSurface, rows: u16) !void {
+    if (self.bottom_overscan_rows == rows) return;
+    try self.queueAndWake(.{ .bottom_overscan_rows = rows });
+    self.bottom_overscan_rows = rows;
 }
 
 pub fn desiredGridSize(self: *const TerminalSurface) rendererpkg.GridSize {

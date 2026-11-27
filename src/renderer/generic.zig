@@ -57,12 +57,24 @@ fn visibleRenderGrid(
     state: *const terminal.RenderState,
     render_rows: terminal.size.CellCountInt,
 ) renderer.GridSize {
+    return visibleRenderGridBelow(cells_size, state, render_rows, 0);
+}
+
+/// As `visibleRenderGrid`, but host bottom overscan rows (see
+/// `overscanBelow`) are part of the visible grid: only the fractional
+/// scroll row past them is clipped.
+fn visibleRenderGridBelow(
+    cells_size: renderer.GridSize,
+    state: *const terminal.RenderState,
+    render_rows: terminal.size.CellCountInt,
+    bottom_rows: terminal.size.CellCountInt,
+) renderer.GridSize {
     var result = cells_size;
     if (result.columns == state.cols and
         result.rows == render_rows and
         render_rows > state.rows)
     {
-        result.rows = state.rows;
+        result.rows = @min(render_rows, state.rows +| bottom_rows);
     }
     return result;
 }
@@ -80,11 +92,21 @@ fn screenSizeUniformInputs(
     state: *const terminal.RenderState,
     render_rows: terminal.size.CellCountInt,
 ) ScreenSizeUniformInputs {
+    return screenSizeUniformInputsBelow(size, cells_size, state, render_rows, 0);
+}
+
+fn screenSizeUniformInputsBelow(
+    size: renderer.Size,
+    cells_size: renderer.GridSize,
+    state: *const terminal.RenderState,
+    render_rows: terminal.size.CellCountInt,
+    bottom_rows: terminal.size.CellCountInt,
+) ScreenSizeUniformInputs {
     return .{
         .screen = size.screen,
         .padding = size.padding,
         .cell = size.cell,
-        .visible_grid = visibleRenderGrid(cells_size, state, render_rows),
+        .visible_grid = visibleRenderGridBelow(cells_size, state, render_rows, bottom_rows),
     };
 }
 
@@ -94,13 +116,29 @@ fn screenSizeUniformInputs(
 /// whole row mid-scroll then keeps the row instead of freeing and rebuilding
 /// it. A renderer that never scrolls by part of a row requests none, as
 /// upstream does.
+///
+/// `bottom_rows` are presentation rows the host draws under its own chrome
+/// below the canonical grid. While scrolled back they show the history
+/// below the viewport, so request that many more; at the bottom there is
+/// nothing below and they stay blank.
 fn overscanBelow(
     requested: terminal.size.CellCountInt,
     scroll_cell_offset: f64,
     at_bottom: bool,
 ) terminal.size.CellCountInt {
-    if (scroll_cell_offset > 0) return 1;
-    return if (at_bottom) 0 else requested;
+    return overscanBelowHost(requested, scroll_cell_offset, at_bottom, 0);
+}
+
+fn overscanBelowHost(
+    requested: terminal.size.CellCountInt,
+    scroll_cell_offset: f64,
+    at_bottom: bool,
+    bottom_rows: terminal.size.CellCountInt,
+) terminal.size.CellCountInt {
+    const fractional: terminal.size.CellCountInt = if (scroll_cell_offset > 0) 1 else 0;
+    if (scroll_cell_offset > 0) return @max(1, bottom_rows + fractional);
+    if (at_bottom) return 0;
+    return @max(requested, bottom_rows);
 }
 
 /// RenderState reports no cursor in its overscan rows. Fractional scrolling
@@ -355,6 +393,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// Remux: the cursor as of the cells last rebuilt (frame_rows.zig).
         remux_cursor: remux_frame_rows.Cursor = .{},
+        /// Presentation rows the host draws below the canonical grid, under
+        /// its own chrome. See `overscanBelow`.
+        bottom_overscan_rows: terminal.size.CellCountInt = 0,
 
         /// The number of frames since the last terminal state reset.
         /// We reset the terminal state after ~100,000 frames (about 10 to
@@ -1559,10 +1600,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // Set the overscan request before every update: the state
                 // can be reset to empty (see max_terminal_state_frame_count).
                 self.terminal_state.overscan_request = .{
-                    .below = overscanBelow(
+                    .below = overscanBelowHost(
                         self.terminal_state.overscan_request.below,
                         scroll_cell_offset,
                         scrollbar.offset >= max_scroll_row,
+                        self.bottom_overscan_rows,
                     ),
                 };
                 try self.terminal_state.beginUpdate(
@@ -1570,7 +1612,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     state.terminal,
                 );
                 self.render_rows = self.terminal_state.rows;
-                if (scroll_cell_offset > 0) {
+                if (scroll_cell_offset > 0 or self.bottom_overscan_rows > 0) {
                     self.render_rows += self.terminal_state.overscan.below;
                     if (cursorInRowBelow(
                         &self.terminal_state,
@@ -1968,11 +2010,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
             if (!std.meta.eql(
                 self.screen_size_uniform_inputs,
-                screenSizeUniformInputs(
+                screenSizeUniformInputsBelow(
                     self.size,
                     self.cells.size,
                     &self.terminal_state,
                     self.render_rows,
+                    self.bottom_overscan_rows,
                 ),
             )) self.updateScreenSizeUniforms();
 
@@ -2377,6 +2420,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         }
 
         /// Resize the screen.
+        pub fn setBottomOverscanRows(self: *Self, rows: terminal.size.CellCountInt) void {
+            self.bottom_overscan_rows = rows;
+        }
+
         pub fn setScreenSize(
             self: *Self,
             size: renderer.Size,
@@ -2400,11 +2447,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         ///
         /// Caller must hold the draw mutex.
         fn updateScreenSizeUniforms(self: *Self) void {
-            const inputs = screenSizeUniformInputs(
+            const inputs = screenSizeUniformInputsBelow(
                 self.size,
                 self.cells.size,
                 &self.terminal_state,
                 self.render_rows,
+                self.bottom_overscan_rows,
             );
             const terminal_size = inputs.screen.subPadding(inputs.padding);
 
@@ -3861,6 +3909,33 @@ test "visible render grid preserves asynchronous cell geometry" {
         renderer.GridSize{ .columns = 80, .rows = 24 },
         visibleRenderGrid(.{ .columns = 80, .rows = 24 }, &state, state.rows),
     );
+}
+
+test "bottom overscan rows stay in the visible grid" {
+    const testing = std.testing;
+    var state: terminal.RenderState = .empty;
+    state.rows = 24;
+    state.cols = 80;
+
+    // Seven host rows below the grid while scrolled back by whole rows.
+    try testing.expectEqualDeep(
+        renderer.GridSize{ .columns = 80, .rows = 31 },
+        visibleRenderGridBelow(.{ .columns = 80, .rows = 31 }, &state, 31, 7),
+    );
+    // Mid-row: the fractional row past them is still clipped.
+    try testing.expectEqualDeep(
+        renderer.GridSize{ .columns = 80, .rows = 31 },
+        visibleRenderGridBelow(.{ .columns = 80, .rows = 32 }, &state, 32, 7),
+    );
+}
+
+test "overscan below covers host rows only while scrolled back" {
+    const testing = std.testing;
+    try testing.expectEqual(0, overscanBelowHost(0, 0, true, 7));
+    try testing.expectEqual(7, overscanBelowHost(0, 0, false, 7));
+    try testing.expectEqual(8, overscanBelowHost(0, 0.5, false, 7));
+    try testing.expectEqual(1, overscanBelowHost(0, 0.5, false, 0));
+    try testing.expectEqual(0, overscanBelowHost(1, 0, true, 0));
 }
 
 test "screen-size uniform inputs track asynchronous grid catch-up" {

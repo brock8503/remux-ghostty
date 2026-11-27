@@ -1890,6 +1890,13 @@ GHOSTTY_API ghostty_terminal_surface_result_e ghostty_terminal_surface_set_size(
     ghostty_terminal_surface_t,
     uint32_t,
     uint32_t);
+// Draws rows presentation rows below the canonical grid, for chrome the host
+// lays over the bottom of the surface. While scrolled back they show the
+// history below the viewport; at the bottom they stay blank. Size the platform
+// view to include them. Canonical terminal geometry is unchanged.
+GHOSTTY_API ghostty_terminal_surface_result_e
+ghostty_terminal_surface_set_bottom_overscan_rows(ghostty_terminal_surface_t,
+                                                  uint16_t);
 // columns and rows are the desired presentation grid. Resizing presentation
 // never mutates the canonical terminal geometry.
 GHOSTTY_API ghostty_terminal_surface_result_e ghostty_terminal_surface_size(

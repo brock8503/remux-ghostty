@@ -558,6 +558,16 @@ pub const CAPI = if (apprt.runtime == apprt.embedded) struct {
         return .ok;
     }
 
+    export fn ghostty_terminal_surface_set_bottom_overscan_rows(
+        surface: ?*Surface,
+        rows: u16,
+    ) Result {
+        const value = surface orelse return .invalid_input;
+        value.core.setBottomOverscanRows(rows) catch |err|
+            return operationError("set bottom overscan rows", err);
+        return .ok;
+    }
+
     export fn ghostty_terminal_surface_size(
         surface: ?*const Surface,
         out_ptr: ?*SurfaceSize,
