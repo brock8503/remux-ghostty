@@ -1023,6 +1023,10 @@ pub const Viewer = struct {
     /// A refresh state query, the hydration captures and a continue.
     const recapture_command_capacity = hydration_command_capacity + 2;
 
+    /// Output tmux held at least this long is too far behind to replay: the
+    /// shown pane is recaptured instead, and the held bytes are dropped.
+    const snapshot_age_ms: u64 = 1500;
+
     /// The commands that start a recapture: a pause, whose reply sends the
     /// snapshot, or on tmux 3.1, which can't pause a pane, the snapshot
     /// itself.
@@ -1285,10 +1289,20 @@ pub const Viewer = struct {
         // notifications likewise update only Viewer-owned window state.
         var left_alternate: ?PaneChange = null;
         var shown_stale = false;
+        var snapshot = false;
         switch (n) {
-            .output, .extended_output => {
-                // Extended output is output that tmux held for a while; its
-                // age matters to a later recapture, not to applying it.
+            .output, .extended_output => output: {
+                // Output tmux held too long is old news on a shown pane: show
+                // the present screen instead of replaying the backlog. The
+                // snapshot holds these bytes, but the burst's scrolled-out
+                // rows are lost from the history.
+                if (n == .extended_output) {
+                    const e = n.extended_output;
+                    if (e.age_ms >= snapshot_age_ms and self.staleIfShownLive(e.pane_id)) {
+                        snapshot = true;
+                        break :output;
+                    }
+                }
                 const out: control.Notification.Output = switch (n) {
                     .output => |o| o,
                     .extended_output => |e| .{ .pane_id = e.pane_id, .data = e.data },
@@ -1309,9 +1323,17 @@ pub const Viewer = struct {
             },
             // tmux's pause-after flow control. A recapture's own pause is
             // answered by its command's reply, not by these.
+            // A paused pane's mirror falls behind tmux: a hidden one stays
+            // paused until it's shown, and a shown one is recaptured now.
             .pause => |id| {
-                if (self.panes.get(id)) |pane| pane.flow_paused = true;
-                return &.{};
+                const pane = self.panes.get(id) orelse return &.{};
+                pane.flow_paused = true;
+                if (pane.phase != .live) return &.{};
+                if (!self.staleIfShownLive(id)) {
+                    pane.stale = true;
+                    return &.{};
+                }
+                snapshot = true;
             },
             .@"continue" => |id| {
                 if (self.panes.get(id)) |pane| pane.flow_paused = false;
@@ -1355,17 +1377,20 @@ pub const Viewer = struct {
         // Setup our empty actions list that commands can populate.
         var actions: std.ArrayList(Action) = .empty;
 
-        // A pane left the alternate screen after a resize, or a window with
-        // out-of-date panes became visible: recapture them.
-        if (left_alternate != null or shown_stale) {
-            {
+        // A pane left the alternate screen after a resize, a window with
+        // out-of-date panes became visible, or a shown pane fell behind:
+        // recapture them.
+        if (left_alternate != null or shown_stale or snapshot) {
+            const action: ?Action = if (left_alternate) |change|
+                .{ .pane_changed = change }
+            else if (shown_stale)
+                .{ .windows = self.windows.items }
+            else
+                null;
+            if (action) |a| {
                 var arena = self.action_arena.promote(self.alloc);
                 defer self.action_arena = arena.state;
-                const action: Action = if (left_alternate) |change|
-                    .{ .pane_changed = change }
-                else
-                    .{ .windows = self.windows.items };
-                actions.append(arena.allocator(), action) catch return self.defunct();
+                actions.append(arena.allocator(), a) catch return self.defunct();
             }
             self.recaptureStaleShownPanes() catch return self.defunct();
             self.appendQueuedCommandActions(&actions) catch return self.defunct();
@@ -1860,8 +1885,30 @@ pub const Viewer = struct {
             const pane = kv.value_ptr.*;
             if (!pane.stale or pane.phase != .live) continue;
             if (!self.paneShown(kv.key_ptr.*)) continue;
+            if (pane.flow_paused) {
+                // tmux sends nothing for the pane until it's continued.
+                try self.command_queue.ensureUnusedCapacity(self.alloc, 1);
+                self.command_queue.appendAssumeCapacity(.{
+                    .command = .{ .pane_continue = kv.key_ptr.* },
+                    .group_end = true,
+                    .refresh_pane_id = kv.key_ptr.*,
+                });
+                pane.flow_paused = false;
+            }
             try self.queueRecapture(kv.key_ptr.*, pane);
         }
+    }
+
+    /// Marks a live pane in the current window stale so the next
+    /// `recaptureStaleShownPanes` recaptures it. False when it can't be
+    /// recaptured now: it's hidden, already recapturing, or a resize is in
+    /// flight.
+    fn staleIfShownLive(self: *Viewer, pane_id: usize) bool {
+        if (self.resize_inflight != null) return false;
+        const pane = self.panes.get(pane_id) orelse return false;
+        if (pane.phase != .live or !self.paneShown(pane_id)) return false;
+        pane.stale = true;
+        return true;
     }
 
     fn hasStaleShownPane(self: *const Viewer) bool {
@@ -4214,6 +4261,190 @@ test "viewer routes extended output like output" {
     );
     defer testing.allocator.free(active);
     try testing.expectEqualStrings("x", active);
+}
+
+test "viewer survives a refused pause-after" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    var sent: std.ArrayList(u8) = .empty;
+    defer sent.deinit(testing.allocator);
+
+    try testStartupCommands(&viewer, "3.5a", &sent);
+    _ = viewer.next(.{ .tmux = .{ .block_end = testClientBlock(
+        "$1 @0 1 %0 83 44 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] shell",
+    ) } });
+    try testing.expect(viewer.command_queue.first().?.command == .flow_control);
+    _ = viewer.next(.{ .tmux = .{ .block_err = testClientBlock("unknown flag -f") } });
+    try testing.expect(viewer.state != .defunct);
+}
+
+/// A 3.5 viewer with window 1 (pane 1) shown and window 2 (pane 2) hidden.
+fn testFlowViewer(viewer: *Viewer) !void {
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    try viewer.windows.append(testing.allocator, try testResizeWindow(1, "9ede,20x10,0,0,1", true));
+    try viewer.windows.append(testing.allocator, try testResizeWindow(2, "9edf,20x10,0,0,2", false));
+    _ = try testResizePane(viewer, 1, 10, "shown");
+    _ = try testResizePane(viewer, 2, 10, "hidden");
+}
+
+/// The index of the action whose command group holds `member`.
+fn testCommandIndex(actions: []const Viewer.Action, member: []const u8) ?usize {
+    for (actions, 0..) |action, i| switch (action) {
+        .command => |group| for (group.members) |m| {
+            if (std.mem.eql(u8, m, member)) return i;
+        },
+        else => {},
+    };
+    return null;
+}
+
+test "paused hidden pane is recaptured when shown" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const hidden = viewer.panes.get(2).?;
+
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .pause = 2 } }).len);
+    try testing.expect(hidden.flow_paused and hidden.stale);
+
+    const switched = testSelectWindow(&viewer, 2);
+    const resumed = testCommandIndex(switched, "refresh-client -A '%2:continue'").?;
+    const paused = testCommandIndex(switched, "refresh-client -A '%2:pause'").?;
+    try testing.expect(resumed < paused);
+    try testing.expect(!hidden.flow_paused);
+    try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, hidden.phase);
+    try testing.expectEqual(0, hidden.replay.items.len);
+    try testing.expect(viewer.state != .defunct);
+
+    // The continue's reply is nothing to apply; the recapture proceeds.
+    _ = testComplete(&viewer, "");
+    const captures = testComplete(&viewer, "");
+    try testing.expect(testCommandWith(captures, "refresh-client -A '%2:continue'") != null);
+    try testing.expectEqual(Viewer.Pane.Phase.refreshing, hidden.phase);
+}
+
+test "hidden pane stays paused" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const hidden = viewer.panes.get(2).?;
+
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .pause = 2 } }).len);
+    testOutput(&viewer, 1, "more");
+    try testing.expectEqual(0, viewer.command_queue.len());
+    try testing.expect(hidden.flow_paused);
+    try testing.expectEqual(Viewer.Pane.Phase.live, hidden.phase);
+}
+
+test "paused shown pane is recaptured now" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const shown = viewer.panes.get(1).?;
+
+    const actions = viewer.next(.{ .tmux = .{ .pause = 1 } });
+    const resumed = testCommandIndex(actions, "refresh-client -A '%1:continue'").?;
+    const paused = testCommandIndex(actions, "refresh-client -A '%1:pause'").?;
+    try testing.expect(resumed < paused);
+    try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, shown.phase);
+
+    // The recapture's own pause is reported too, and changes nothing.
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .pause = 1 } }).len);
+    try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, shown.phase);
+}
+
+test "old extended output triggers a snapshot" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const shown = viewer.panes.get(1).?;
+
+    var data = "backlog".*;
+    const actions = viewer.next(.{ .tmux = .{ .extended_output = .{
+        .pane_id = 1,
+        .age_ms = 1600,
+        .data = &data,
+    } } });
+    try testing.expect(testCommandWith(actions, "refresh-client -A '%1:pause'") != null);
+    try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, shown.phase);
+    const queued = viewer.command_queue.len();
+
+    // The held bytes are in the snapshot, not applied.
+    {
+        const kept = try shown.terminal_owner.terminal.plainString(testing.allocator);
+        defer testing.allocator.free(kept);
+        try testing.expectEqualStrings("shown", kept);
+    }
+
+    // More old output while recapturing asks for nothing more.
+    const again = viewer.next(.{ .tmux = .{ .extended_output = .{
+        .pane_id = 1,
+        .age_ms = 1700,
+        .data = &data,
+    } } });
+    try expectNoCommand(again);
+    try testing.expectEqual(queued, viewer.command_queue.len());
+    try testing.expect(viewer.state != .defunct);
+}
+
+test "old extended output on a hidden pane is applied" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+
+    var data = "!".*;
+    const actions = viewer.next(.{ .tmux = .{ .extended_output = .{
+        .pane_id = 2,
+        .age_ms = 5000,
+        .data = &data,
+    } } });
+    try expectNoCommand(actions);
+    try testing.expectEqual(Viewer.Pane.Phase.live, viewer.panes.get(2).?.phase);
+}
+
+test "fresh extended output is applied" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const shown = viewer.panes.get(1).?;
+
+    var data = "!".*;
+    const actions = viewer.next(.{ .tmux = .{ .extended_output = .{
+        .pane_id = 1,
+        .age_ms = 200,
+        .data = &data,
+    } } });
+    try expectNoCommand(actions);
+    try testing.expectEqual(Viewer.Pane.Phase.live, shown.phase);
+    try testing.expect(!shown.stale);
+    const contents = try shown.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("shown!", contents);
+}
+
+test "reattach clears pause state" {
+    {
+        var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+        defer viewer.deinit();
+        try testFlowViewer(&viewer);
+        _ = viewer.next(.{ .tmux = .{ .pause = 2 } });
+        var data = "x".*;
+        _ = viewer.next(.{ .tmux = .{ .extended_output = .{
+            .pane_id = 1,
+            .age_ms = 1600,
+            .data = &data,
+        } } });
+        try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, viewer.panes.get(1).?.phase);
+    }
+
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    var sent: std.ArrayList(u8) = .empty;
+    defer sent.deinit(testing.allocator);
+    try testStartupCommands(&viewer, "3.5a", &sent);
+    try testing.expect(std.mem.containsAtLeast(u8, sent.items, 1, "refresh-client -f pause-after=2"));
+    for (viewer.panes.values()) |pane| try testing.expect(!pane.flow_paused);
 }
 
 test "minimum tmux version" {
