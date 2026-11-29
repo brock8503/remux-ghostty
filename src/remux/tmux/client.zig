@@ -1036,6 +1036,7 @@ test "control client hydrates as one group and keeps later command independent" 
             "%begin 3 3 1\n" ++
             "$0 @0 1 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 shell\n" ++
             "%end 3 3 1\n" ++
+            "%begin 4 4 1\n%end 4 4 1\n" ++ // pause-after reply
             "%window-add @1\n",
         &actions,
     );
@@ -1094,7 +1095,8 @@ test "control client hydration error skips only its group" {
             "%begin 2 2 1\n3.5a\n%end 2 2 1\n" ++
             "%begin 3 3 1\n" ++
             "$0 @0 1 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 shell\n" ++
-            "%end 3 3 1\n",
+            "%end 3 3 1\n" ++
+            "%begin 4 4 1\n%end 4 4 1\n", // pause-after reply
         &actions,
     );
     try client.consumeOutbound(client.outboundBytes().len);
@@ -1133,7 +1135,9 @@ fn openTracePaneTestClient(
         "%begin 2 2 1\n3.5a\n%end 2 2 1\n" ++
             "%begin 3 3 1\n" ++
             "$42 @0 1 %0 100 30 a87d,100x30,0,0,0 a87d,100x30,0,0,0 shell\n" ++
-            "%end 3 3 1\n",
+            "%end 3 3 1\n" ++
+            // The pause-after reply, queued behind the topology.
+            "%begin 4 4 1\n%end 4 4 1\n",
         actions,
     );
     try client.consumeOutbound(client.outboundBytes().len);
@@ -1395,7 +1399,7 @@ test "control client server block cannot consume a Viewer command" {
         &actions,
     );
     try testing.expectEqualStrings("3.5a", client.viewer.tmux_version);
-    try testing.expectEqual(1, client.viewer.sent_command_count);
+    try testing.expectEqual(2, client.viewer.sent_command_count);
 }
 
 test "control client forwards partial outbound consumption" {
@@ -1566,7 +1570,8 @@ test "control client exposes pane phase and retained terminal lifetime" {
             "%begin 2 2 1\n3.5a\n%end 2 2 1\n" ++
             "%begin 3 3 1\n" ++
             "$0 @0 1 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 shell\n" ++
-            "%end 3 3 1\n",
+            "%end 3 3 1\n" ++
+            "%begin 4 4 1\n%end 4 4 1\n", // pause-after reply
         &actions,
     );
     try testing.expectEqual(
@@ -1884,7 +1889,8 @@ test "control client recaptures fewer history rows after their reply is too larg
         &client,
         &actions,
         "%begin 1792870512 278 1\n3.5a\n%end 1792870512 278 1\n" ++
-            "%begin 1792870513 279 1\n$0 @0 1 %0 6 2 ce5d,6x2,0,0,0 ce5d,6x2,0,0,0 sleep\n%end 1792870513 279 1\n",
+            "%begin 1792870513 279 1\n$0 @0 1 %0 6 2 ce5d,6x2,0,0,0 ce5d,6x2,0,0,0 sleep\n%end 1792870513 279 1\n" ++
+            "%begin 1792870513 999 1\n%end 1792870513 999 1\n",
     );
     try testing.expect(std.mem.containsAtLeast(
         u8,
@@ -1970,7 +1976,8 @@ test "control client recaptures plain screens after their styled reply is too la
         &client,
         &actions,
         "%begin 1792870564 278 1\n3.5a\n%end 1792870564 278 1\n" ++
-            "%begin 1792870564 279 1\n$0 @0 1 %0 6 2 ce5d,6x2,0,0,0 ce5d,6x2,0,0,0 sleep\n%end 1792870564 279 1\n",
+            "%begin 1792870564 279 1\n$0 @0 1 %0 6 2 ce5d,6x2,0,0,0 ce5d,6x2,0,0,0 sleep\n%end 1792870564 279 1\n" ++
+            "%begin 1792870564 999 1\n%end 1792870564 999 1\n",
     );
     try client.consumeOutbound(client.outboundBytes().len);
     try client.feed(
@@ -2047,7 +2054,8 @@ test "control client reads past the rest of a pending escape sequence too large 
         &client,
         &actions,
         "%begin 1792879996 277 1\n3.5a\n%end 1792879996 277 1\n" ++
-            "%begin 1792879996 278 1\n$0 @0 1 %0 6 2 ce5d,6x2,0,0,0 ce5d,6x2,0,0,0 zsh\n%end 1792879996 278 1\n",
+            "%begin 1792879996 278 1\n$0 @0 1 %0 6 2 ce5d,6x2,0,0,0 ce5d,6x2,0,0,0 zsh\n%end 1792879996 278 1\n" ++
+            "%begin 1792879996 999 1\n%end 1792879996 999 1\n",
     );
     try client.consumeOutbound(client.outboundBytes().len);
     try client.feed(
@@ -2093,7 +2101,8 @@ fn openDroppedPendingTestClient(
         client,
         actions,
         "%begin 1792883185 278 1\n3.5a\n%end 1792883185 278 1\n" ++
-            "%begin 1792883185 279 1\n$0 @0 1 %0 20 4 e95d,20x4,0,0,0 e95d,20x4,0,0,0 Python\n%end 1792883185 279 1\n",
+            "%begin 1792883185 279 1\n$0 @0 1 %0 20 4 e95d,20x4,0,0,0 e95d,20x4,0,0,0 Python\n%end 1792883185 279 1\n" ++
+            "%begin 1792883185 999 1\n%end 1792883185 999 1\n",
     );
     try client.consumeOutbound(client.outboundBytes().len);
     try client.feed(

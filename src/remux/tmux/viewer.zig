@@ -545,6 +545,11 @@ pub const Viewer = struct {
         /// It postdates the snapshot and is applied after it.
         replay: std.ArrayList(u8) = .empty,
 
+        /// tmux paused this pane's output with `%pause` because the client
+        /// fell behind the `pause-after` age, and hasn't continued it yet.
+        /// Separate from a recapture's own pause, which `phase` tracks.
+        flow_paused: bool = false,
+
         /// Whether output while `.refreshing` is kept for replay (a paused
         /// recapture) or already covered by the snapshot (tmux 3.1, which
         /// can't pause a pane).
@@ -1281,7 +1286,14 @@ pub const Viewer = struct {
         var left_alternate: ?PaneChange = null;
         var shown_stale = false;
         switch (n) {
-            .output => |out| {
+            .output, .extended_output => {
+                // Extended output is output that tmux held for a while; its
+                // age matters to a later recapture, not to applying it.
+                const out: control.Notification.Output = switch (n) {
+                    .output => |o| o,
+                    .extended_output => |e| .{ .pane_id = e.pane_id, .data = e.data },
+                    else => unreachable,
+                };
                 const result = self.receivedOutput(out) catch |err| {
                     log.warn(
                         "failed to process output for pane id={}, becoming defunct: {}",
@@ -1294,6 +1306,16 @@ pub const Viewer = struct {
                     return self.singleAction(.{ .pane_changed = changed.change });
                 }
                 left_alternate = changed.change;
+            },
+            // tmux's pause-after flow control. A recapture's own pause is
+            // answered by its command's reply, not by these.
+            .pause => |id| {
+                if (self.panes.get(id)) |pane| pane.flow_paused = true;
+                return &.{};
+            },
+            .@"continue" => |id| {
+                if (self.panes.get(id)) |pane| pane.flow_paused = false;
+                return &.{};
             },
             .window_pane_changed => |info| return if (self.windowPaneChanged(
                 info.window_id,
@@ -1359,6 +1381,9 @@ pub const Viewer = struct {
             .block_end, .block_err, .block_overflow => unreachable,
 
             .output,
+            .extended_output,
+            .pause,
+            .@"continue",
             .window_pane_changed,
             .session_window_changed,
             .window_renamed,
@@ -2273,9 +2298,16 @@ pub const Viewer = struct {
 
             .hydration_recheck => try self.receivedHydrationRecheck(content),
 
-            .tmux_version => if (try self.receivedTmuxVersion(content)) |reason| {
-                return reason;
+            .tmux_version => {
+                if (try self.receivedTmuxVersion(content)) |reason| return reason;
+
+                // Ask tmux to pause a pane whose output the client is two
+                // seconds behind, rather than buffering it for a link that
+                // can't keep up. `refresh-client -f` exists from tmux 3.2.
+                if (self.isAtLeastTmux32()) try self.queueCommands(&.{.flow_control});
             },
+
+            .flow_control => {},
 
             .client_size, .resize_client => {},
 
@@ -2366,7 +2398,7 @@ pub const Viewer = struct {
         };
         if (command.isHydration()) return error.HydrationFailed;
         switch (command) {
-            .pane_metadata, .user => return null,
+            .pane_metadata, .user, .flow_control => return null,
 
             // tmux skips the rest of a group after a failed member, so the
             // after sample always reports the outcome.
@@ -3584,6 +3616,9 @@ const Command = union(enum) {
     /// Get the tmux server version.
     tmux_version,
 
+    /// Have tmux pause panes the client falls behind on (`pause-after`).
+    flow_control,
+
     /// Report the initial control-client grid before querying topology.
     client_size: Viewer.ClientSize,
 
@@ -3635,6 +3670,7 @@ const Command = union(enum) {
             .pane_refresh_state,
             .pane_metadata,
             .tmux_version,
+            .flow_control,
             .client_size,
             .resize_sample_before,
             .resize_client,
@@ -3672,6 +3708,7 @@ const Command = union(enum) {
             .list_windows,
             .pane_metadata,
             .tmux_version,
+            .flow_control,
             .client_size,
             .resize_sample_before,
             .resize_client,
@@ -3753,6 +3790,8 @@ const Command = union(enum) {
                 "display-message -p '{s}'",
                 .{comptime Format.tmux_version.comptimeFormat()},
             )),
+
+            .flow_control => try writer.writeAll("refresh-client -f pause-after=2"),
 
             .client_size, .resize_client => |client_size| try writer.print(
                 "refresh-client -C {d}x{d}",
@@ -4096,6 +4135,85 @@ test "retained terminal outlives concurrent pane removal" {
     context.proceed.set(testing.io);
     try context.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
     try testing.expectEqual(10, context.observed_cols);
+}
+
+/// Start a viewer, answer its version query with `version`, and return the
+/// commands the version reply sends.
+fn testStartupCommands(viewer: *Viewer, version: []const u8, out: *std.ArrayList(u8)) !void {
+    _ = viewer.next(.handshake_ok);
+    _ = viewer.next(.{ .tmux = .{ .session_changed = .{ .id = 1, .name = "s" } } });
+    const actions = viewer.next(.{ .tmux = .{ .block_end = testClientBlock(version) } });
+    for (actions) |action| if (action == .command) {
+        for (action.command.members) |member| {
+            try out.appendSlice(testing.allocator, member);
+            try out.append(testing.allocator, '\n');
+        }
+    };
+}
+
+test "viewer sends pause-after on tmux 3.2" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    var sent: std.ArrayList(u8) = .empty;
+    defer sent.deinit(testing.allocator);
+
+    try testStartupCommands(&viewer, "3.2a", &sent);
+    try testing.expect(std.mem.containsAtLeast(u8, sent.items, 1, "refresh-client -f pause-after=2"));
+}
+
+test "viewer omits pause-after on tmux 3.1" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    var sent: std.ArrayList(u8) = .empty;
+    defer sent.deinit(testing.allocator);
+
+    try testStartupCommands(&viewer, "3.1c", &sent);
+    try testing.expect(!std.mem.containsAtLeast(u8, sent.items, 1, "pause-after"));
+
+    // A stray flow-control notification is ignored.
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .pause = 1 } }).len);
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .@"continue" = 1 } }).len);
+    try testing.expect(viewer.state != .defunct);
+}
+
+test "viewer tracks flow control pause and continue" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try addTestPane(&viewer);
+    pane.phase = .live;
+
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .pause = 1 } }).len);
+    try testing.expect(pane.flow_paused);
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .@"continue" = 1 } }).len);
+    try testing.expect(!pane.flow_paused);
+
+    // Unknown panes are ignored.
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .pause = 99 } }).len);
+    try testing.expect(viewer.state != .defunct);
+}
+
+test "viewer routes extended output like output" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try addTestPane(&viewer);
+    pane.phase = .live;
+
+    var data = "x".*;
+    const actions = viewer.next(.{ .tmux = .{ .extended_output = .{
+        .pane_id = 1,
+        .age_ms = 10,
+        .data = &data,
+    } } });
+    try testing.expectEqual(1, actions.len);
+    try testing.expectEqual(1, actions[0].pane_changed.pane_id);
+    const active = try pane.terminal_owner.terminal.screens.active.dumpStringAlloc(
+        testing.allocator,
+        .{ .active = .{} },
+    );
+    defer testing.allocator.free(active);
+    try testing.expectEqualStrings("x", active);
 }
 
 test "minimum tmux version" {
@@ -4564,6 +4682,7 @@ test "session changed resets state" {
                 }
             }).check,
         },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } }, // pause-after reply
         // tmux queues session-change notifications after all command response
         // blocks that preceded the switch. Drain the pane hydration group
         // before injecting the notification below.
@@ -4763,6 +4882,7 @@ test "initial flow" {
                 }
             }).check,
         },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } }, // pause-after reply
     });
 
     const pane_state =
@@ -5330,6 +5450,7 @@ test "layout change" {
                 }
             }).check,
         },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } }, // pause-after reply
         // Complete all capture-pane commands for pane 0 (primary and alternate)
         // plus pane_state
         .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
@@ -5414,6 +5535,7 @@ test "layout_change emits a new group while another group is pending" {
                 }
             }).check,
         },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } }, // pause-after reply
         // Do NOT complete capture-pane commands. A new pane still produces an
         // independent hydration group immediately.
         .{
@@ -5467,6 +5589,7 @@ test "layout_change returns command when queue was empty" {
             } },
             .contains_tags = &.{ .windows, .command },
         },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } }, // pause-after reply
         // Complete all capture-pane commands for pane 0
         .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
         .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
@@ -5729,6 +5852,7 @@ test "window_add queues list_windows when queue empty" {
             } },
             .contains_tags = &.{ .windows, .command },
         },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } }, // pause-after reply
         // Complete all capture-pane commands for pane 0
         .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
         .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
@@ -5796,6 +5920,7 @@ test "window_add emits list_windows while another group is pending" {
                 }
             }).check,
         },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } }, // pause-after reply
         // Do NOT complete capture-pane commands. The independent window
         // refresh is still emitted immediately.
         .{
@@ -6655,6 +6780,7 @@ fn testAttach(
     _ = viewer.next(.{ .tmux = .{ .session_changed = .{ .id = 1, .name = "s" } } });
     _ = testComplete(viewer, version);
     _ = testComplete(viewer, list_windows);
+    if (viewer.isAtLeastTmux32()) _ = testComplete(viewer, ""); // pause-after
     _ = testComplete(viewer, pane_state);
     for (0..viewer.panes.count() * 4) |_| _ = testComplete(viewer, "");
     try testing.expect(viewer.command_queue.empty());

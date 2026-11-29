@@ -343,6 +343,48 @@ pub const Parser = struct {
             // Important: do not clear the buffer because data points into it.
             self.state = .idle;
             return .{ .output = .{ .pane_id = id, .data = data } };
+        } else if (std.mem.eql(u8, cmd, "%extended-output")) cmd: {
+            // `%extended-output %<pane> <age-ms> : <data>`. The payload is
+            // opaque like `%output`, so only the ASCII header is parsed and
+            // the first ` : ` ends it, whatever the payload holds.
+            const prefix = "%extended-output %";
+            if (!std.mem.startsWith(u8, line, prefix)) {
+                log.warn("failed to match notification cmd={s} line=\"{s}\"", .{ cmd, line });
+                break :cmd;
+            }
+
+            const rest = line[prefix.len..];
+            const sep = std.mem.indexOf(u8, rest, " : ") orelse {
+                log.warn("failed to match notification cmd={s} line=\"{s}\"", .{ cmd, line });
+                break :cmd;
+            };
+            var fields = std.mem.splitScalar(u8, rest[0..sep], ' ');
+            const id = std.fmt.parseInt(usize, fields.next().?, 10) catch {
+                log.warn("failed to parse extended output pane id line=\"{s}\"", .{line});
+                break :cmd;
+            };
+            const age_ms = std.fmt.parseInt(u64, fields.next() orelse "", 10) catch {
+                log.warn("failed to parse extended output age line=\"{s}\"", .{line});
+                break :cmd;
+            };
+            if (fields.next() != null) {
+                log.warn("failed to match notification cmd={s} line=\"{s}\"", .{ cmd, line });
+                break :cmd;
+            }
+            const data = rest[sep + 3 ..];
+
+            // Important: do not clear the buffer because data points into it.
+            self.state = .idle;
+            return .{ .extended_output = .{ .pane_id = id, .age_ms = age_ms, .data = data } };
+        } else if (std.mem.eql(u8, cmd, "%pause") or std.mem.eql(u8, cmd, "%continue")) cmd: {
+            const is_pause = cmd[1] == 'p';
+            const id = parsePaneId(line[cmd.len..]) orelse {
+                log.warn("failed to parse notification cmd={s} line=\"{s}\"", .{ cmd, line });
+                break :cmd;
+            };
+            self.buffer.clearRetainingCapacity();
+            self.state = .idle;
+            return if (is_pause) .{ .pause = id } else .{ .@"continue" = id };
         } else if (std.mem.eql(u8, cmd, "%session-changed")) cmd: {
             var re = oni.Regex.init(
                 "^%session-changed \\$([0-9]+) (.+)$",
@@ -728,6 +770,12 @@ pub fn decodeEscapedOutput(data: []u8) []const u8 {
     return data[0..write_idx];
 }
 
+/// Parses the ` %<id>` that follows a pane notification's name.
+fn parsePaneId(rest: []const u8) ?usize {
+    if (!std.mem.startsWith(u8, rest, " %")) return null;
+    return std.fmt.parseInt(usize, rest[2..], 10) catch null;
+}
+
 fn isOctalDigit(byte: u8) bool {
     return byte >= '0' and byte <= '7';
 }
@@ -760,6 +808,22 @@ pub const Notification = union(enum) {
     /// Raw tmux-escaped output from a pane. Consumers that feed a terminal
     /// must decode `data` exactly once with `decodeEscapedOutput`.
     output: Output,
+
+    /// tmux paused the pane (`%pause %<pane>`) because the client fell behind
+    /// the `pause-after` age. Its output stops until it is continued.
+    pause: usize,
+
+    /// tmux resumed the pane (`%continue %<pane>`).
+    @"continue": usize,
+
+    /// Output from a pane under `pause-after` flow control. `age_ms` is how
+    /// long tmux held the data before sending it. `data` is escaped like
+    /// `output`.
+    extended_output: struct {
+        pane_id: usize,
+        age_ms: u64,
+        data: []u8,
+    },
 
     /// The client is now attached to the session with ID session-id, which is
     /// named name.
@@ -1177,6 +1241,65 @@ test "tmux output" {
     try testing.expect(n == .output);
     try testing.expectEqual(42, n.output.pane_id);
     try testing.expectEqualStrings("foo bar baz", n.output.data);
+}
+
+test "tmux pause" {
+    const testing = std.testing;
+    var c: Parser = .{ .buffer = .init(testing.allocator) };
+    defer c.deinit();
+
+    for ("%pause %7") |byte| try testing.expect(try c.put(byte) == null);
+    const n = (try c.put('\n')).?;
+    try testing.expect(n == .pause);
+    try testing.expectEqual(7, n.pause);
+}
+
+test "tmux continue" {
+    const testing = std.testing;
+    var c: Parser = .{ .buffer = .init(testing.allocator) };
+    defer c.deinit();
+
+    for ("%continue %7") |byte| try testing.expect(try c.put(byte) == null);
+    const n = (try c.put('\n')).?;
+    try testing.expect(n == .@"continue");
+    try testing.expectEqual(7, n.@"continue");
+}
+
+test "tmux extended output" {
+    const testing = std.testing;
+    var c: Parser = .{ .buffer = .init(testing.allocator) };
+    defer c.deinit();
+
+    for ("%extended-output %3 1234 : hi") |byte| try testing.expect(try c.put(byte) == null);
+    const n = (try c.put('\n')).?;
+    try testing.expect(n == .extended_output);
+    try testing.expectEqual(3, n.extended_output.pane_id);
+    try testing.expectEqual(1234, n.extended_output.age_ms);
+    try testing.expectEqualStrings("hi", n.extended_output.data);
+}
+
+test "tmux extended output with colon in payload" {
+    const testing = std.testing;
+    var c: Parser = .{ .buffer = .init(testing.allocator) };
+    defer c.deinit();
+
+    for ("%extended-output %3 5 : a : b") |byte| try testing.expect(try c.put(byte) == null);
+    const n = (try c.put('\n')).?;
+    try testing.expect(n == .extended_output);
+    try testing.expectEqual(3, n.extended_output.pane_id);
+    try testing.expectEqual(5, n.extended_output.age_ms);
+    try testing.expectEqualStrings("a : b", n.extended_output.data);
+}
+
+test "tmux malformed flow control lines are dropped" {
+    const testing = std.testing;
+    var c: Parser = .{ .buffer = .init(testing.allocator) };
+    defer c.deinit();
+
+    for ([_][]const u8{ "%pause 7", "%continue %x", "%extended-output %3 x : hi", "%extended-output %3 5 hi" }) |line| {
+        for (line) |byte| try testing.expect(try c.put(byte) == null);
+        try testing.expect(try c.put('\n') == null);
+    }
 }
 
 test "tmux output accepts non-utf8 payload" {
