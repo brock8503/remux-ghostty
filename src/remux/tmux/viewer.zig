@@ -1328,7 +1328,16 @@ pub const Viewer = struct {
             .pause => |id| {
                 const pane = self.panes.get(id) orelse return &.{};
                 pane.flow_paused = true;
-                if (pane.phase != .live) return &.{};
+                switch (pane.phase) {
+                    .live => {},
+                    // A recapture ends with a continue; initial hydration
+                    // doesn't, so the pane is recaptured once it's live.
+                    .initial_hydrating => {
+                        pane.stale = true;
+                        return &.{};
+                    },
+                    else => return &.{},
+                }
                 if (!self.staleIfShownLive(id)) {
                     pane.stale = true;
                     return &.{};
@@ -4444,7 +4453,57 @@ test "reattach clears pause state" {
     defer sent.deinit(testing.allocator);
     try testStartupCommands(&viewer, "3.5a", &sent);
     try testing.expect(std.mem.containsAtLeast(u8, sent.items, 1, "refresh-client -f pause-after=2"));
-    for (viewer.panes.values()) |pane| try testing.expect(!pane.flow_paused);
+    _ = testComplete(&viewer, "$1 @1 1 %1 20 10 9ede,20x10,0,0,1 9ede,20x10,0,0,1 a");
+    _ = testComplete(&viewer, ""); // pause-after
+    _ = testComplete(&viewer, testStateLine(1, 20, 10));
+    while (!viewer.command_queue.empty()) _ = testComplete(&viewer, "");
+    const pane = viewer.panes.get(1).?;
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    try testing.expect(!pane.flow_paused);
+}
+
+test "pause during initial hydration is continued once shown" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    _ = viewer.next(.handshake_ok);
+    _ = viewer.next(.{ .tmux = .{ .session_changed = .{ .id = 1, .name = "s" } } });
+    _ = testComplete(&viewer, "3.5a");
+    _ = testComplete(&viewer, "$1 @1 1 %1 20 10 9ede,20x10,0,0,1 9ede,20x10,0,0,1 a\n" ++
+        "$1 @2 0 %2 20 10 9edf,20x10,0,0,2 9edf,20x10,0,0,2 b");
+    _ = testComplete(&viewer, ""); // pause-after
+
+    try testing.expectEqual(Viewer.Pane.Phase.initial_hydrating, viewer.panes.get(1).?.phase);
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .pause = 1 } }).len);
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .pause = 2 } }).len);
+
+    // The shown pane is continued and recaptured when hydration ends.
+    var continued = testCommandWith(
+        testComplete(&viewer, testStateLine(1, 20, 10) ++ "\n" ++ testStateLine(2, 20, 10)),
+        "refresh-client -A '%1:continue'",
+    ) != null;
+    var replies: usize = 0;
+    while (!continued and !viewer.command_queue.empty() and replies < 20) : (replies += 1) {
+        const actions = testComplete(&viewer, "");
+        try testing.expect(testCommandWith(actions, "refresh-client -A '%2:continue'") == null);
+        continued = testCommandWith(actions, "refresh-client -A '%1:continue'") != null;
+    }
+    try testing.expect(continued);
+    try testing.expect(viewer.state != .defunct);
+
+    // The hidden one stays paused through the rest of hydration.
+    while (!viewer.command_queue.empty() and replies < 40) : (replies += 1) {
+        const actions = testComplete(&viewer, "");
+        try testing.expect(testCommandWith(actions, "refresh-client -A '%2:continue'") == null);
+    }
+    try testing.expect(viewer.state != .defunct);
+    try testing.expectEqual(Viewer.Pane.Phase.live, viewer.panes.get(2).?.phase);
+    try testing.expect(viewer.panes.get(2).?.flow_paused);
+
+    // It's continued and recaptured when its window is shown.
+    const switched = testSelectWindow(&viewer, 2);
+    const resumed = testCommandIndex(switched, "refresh-client -A '%2:continue'").?;
+    const paused = testCommandIndex(switched, "refresh-client -A '%2:pause'").?;
+    try testing.expect(resumed < paused);
 }
 
 test "minimum tmux version" {
