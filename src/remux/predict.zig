@@ -6,20 +6,26 @@
 //! This file is pure logic. The overlay that draws `guesses()` and the round
 //! trip feed for `setRtt` live elsewhere.
 //!
-//! Epochs: every guess carries the epoch it was made in. A key the predictor
-//! does not understand (`other`: Return, Ctrl, Esc, Tab) clears the guesses
+//! Epochs: a key the predictor does not understand (`other`: Return, Ctrl,
+//! Esc, Tab), or a character whose cell width is not one, clears the guesses
 //! and starts a new epoch, since the screen after it is unknowable. A guess
-//! the real output contradicts clears every guess and turns prediction off
-//! (a password prompt, say). Typed text is still tracked while off, and the
+//! the real output contradicts, or one left unconfirmed past its expiry (a
+//! password prompt with no output, say), clears every guess and turns
+//! prediction off. Each guess carries the time it was typed for that expiry. Typed text is still tracked while off, and the
 //! first confirm that shows it echoed with the cursor after it turns
 //! prediction back on.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const unicode = @import("../unicode/main.zig");
 
 /// Below this round trip the echo arrives fast enough that guessing only adds
 /// flicker.
 pub const prediction_min_rtt_ms: u32 = 30;
+
+/// A guess unconfirmed for longer than 2 x RTT plus this margin counts as
+/// a mismatch: the echo is not coming (a password prompt with no output).
+pub const expiry_margin_ms: u64 = 50;
 
 pub const Key = union(enum) { char: u21, backspace, left, right, other };
 
@@ -47,8 +53,8 @@ pub const Predictor = struct {
     /// The typed text not yet seen in the real output, in typing order.
     /// While prediction is off these are tentative and not shown.
     items: std.ArrayList(Guess) = .empty,
-    /// The epoch each entry of `items` was made in.
-    epochs: std.ArrayList(u32) = .empty,
+    /// When each entry of `items` was typed, in milliseconds.
+    born_ms: std.ArrayList(u64) = .empty,
     epoch: u32 = 0,
     /// Where the cursor will be once the typed keys are echoed. Null when
     /// nothing is pending, so the real cursor is the best guess.
@@ -67,12 +73,12 @@ pub const Predictor = struct {
 
     pub fn deinit(self: *Predictor) void {
         self.items.deinit(self.alloc);
-        self.epochs.deinit(self.alloc);
+        self.born_ms.deinit(self.alloc);
         self.* = undefined;
     }
 
     /// A key the user typed for this pane. Returns whether a guess was made.
-    pub fn typed(self: *Predictor, key: Key, ctx: Context) bool {
+    pub fn typed(self: *Predictor, key: Key, ctx: Context, now_ms: u64) bool {
         if (ctx.alternate_screen) {
             self.newEpoch();
             return false;
@@ -90,8 +96,11 @@ pub const Predictor = struct {
             },
 
             .char => |c| {
-                if (self.mid_line or at.col + 1 >= ctx.cols) {
-                    // Insert or wrap: the screen after this is unknown.
+                if (self.mid_line or at.col + 1 >= ctx.cols or
+                    unicode.codepointWidth(c) != 1)
+                {
+                    // Insert, wrap, or a cell width other than one: the
+                    // screen after this is unknown.
                     self.newEpoch();
                     return false;
                 }
@@ -103,7 +112,7 @@ pub const Predictor = struct {
                     self.newEpoch();
                     return false;
                 };
-                self.epochs.append(self.alloc, self.epoch) catch {
+                self.born_ms.append(self.alloc, now_ms) catch {
                     _ = self.items.pop();
                     self.newEpoch();
                     return false;
@@ -123,14 +132,19 @@ pub const Predictor = struct {
                     return false;
                 }
                 _ = self.items.pop();
-                _ = self.epochs.pop();
+                _ = self.born_ms.pop();
                 self.predicted = .{ .row = last.row, .col = last.col };
                 if (self.items.items.len == 0) self.predicted = null;
                 return self.showing();
             },
 
             .left => {
-                if (!self.showing() or at.col == 0) {
+                // Only back over text we typed, never into the prompt.
+                const first = self.firstGuess() orelse {
+                    self.newEpoch();
+                    return false;
+                };
+                if (!self.showing() or first.row != at.row or at.col <= first.col) {
                     self.newEpoch();
                     return false;
                 }
@@ -172,7 +186,7 @@ pub const Predictor = struct {
             if (cell == g.char) {
                 echoed_upto = .{ .row = g.row, .col = g.col + 1 };
                 _ = self.items.orderedRemove(i);
-                _ = self.epochs.orderedRemove(i);
+                _ = self.born_ms.orderedRemove(i);
                 continue;
             }
 
@@ -195,6 +209,18 @@ pub const Predictor = struct {
         if (self.items.items.len == 0) {
             self.predicted = null;
             self.mid_line = false;
+        }
+    }
+
+    /// Call periodically. A guess older than 2 x RTT plus the margin is
+    /// treated as a mismatch, so an unechoed password never stays drawn.
+    pub fn expire(self: *Predictor, now_ms: u64) void {
+        const limit = 2 * @as(u64, self.rtt_ms) + expiry_margin_ms;
+        for (self.born_ms.items) |born| {
+            if (now_ms -| born > limit) {
+                self.mismatch();
+                return;
+            }
         }
     }
 
@@ -223,6 +249,11 @@ pub const Predictor = struct {
         return self.enabled and self.rtt_ms >= prediction_min_rtt_ms;
     }
 
+    fn firstGuess(self: *const Predictor) ?Guess {
+        if (self.items.items.len == 0) return null;
+        return self.items.items[0];
+    }
+
     fn lastGuess(self: *const Predictor) ?Guess {
         if (self.items.items.len == 0) return null;
         return self.items.items[self.items.items.len - 1];
@@ -230,7 +261,7 @@ pub const Predictor = struct {
 
     fn newEpoch(self: *Predictor) void {
         self.items.clearRetainingCapacity();
-        self.epochs.clearRetainingCapacity();
+        self.born_ms.clearRetainingCapacity();
         self.predicted = null;
         self.mid_line = false;
         self.epoch +%= 1;
@@ -309,8 +340,8 @@ test "predict echo appears and confirms" {
     var s: FakeScreen = .{};
     s.write("$ ");
 
-    try testing.expect(p.typed(.{ .char = 'l' }, s.context()));
-    try testing.expect(p.typed(.{ .char = 's' }, s.context()));
+    try testing.expect(p.typed(.{ .char = 'l' }, s.context(), 0));
+    try testing.expect(p.typed(.{ .char = 's' }, s.context(), 0));
     try testing.expectEqualSlices(Guess, &.{
         .{ .row = 0, .col = 2, .char = 'l' },
         .{ .row = 0, .col = 3, .char = 's' },
@@ -332,7 +363,7 @@ test "predict off on alternate screen" {
     var p = testPredictor();
     defer p.deinit();
     var s: FakeScreen = .{ .alt = true };
-    try testing.expect(!p.typed(.{ .char = 'j' }, s.context()));
+    try testing.expect(!p.typed(.{ .char = 'j' }, s.context(), 0));
     try testing.expectEqual(@as(usize, 0), p.guesses().len);
 }
 
@@ -341,8 +372,8 @@ test "predict clears on switch to alternate" {
     defer p.deinit();
     var s: FakeScreen = .{};
     s.write("$ ");
-    try testing.expect(p.typed(.{ .char = 'v' }, s.context()));
-    try testing.expect(p.typed(.{ .char = 'i' }, s.context()));
+    try testing.expect(p.typed(.{ .char = 'v' }, s.context(), 0));
+    try testing.expect(p.typed(.{ .char = 'i' }, s.context(), 0));
 
     // An editor took the screen before the echo was drawn.
     s.alt = true;
@@ -356,8 +387,8 @@ test "predict disables after mismatch until echo seen" {
     var s: FakeScreen = .{};
     s.write("Password: ");
 
-    try testing.expect(p.typed(.{ .char = 'h' }, s.context()));
-    try testing.expect(p.typed(.{ .char = 'u' }, s.context()));
+    try testing.expect(p.typed(.{ .char = 'h' }, s.context(), 0));
+    try testing.expect(p.typed(.{ .char = 'u' }, s.context(), 0));
 
     // Output arrives (the prompt redraws), but the typed text never shows.
     s.row = 1;
@@ -371,7 +402,7 @@ test "predict disables after mismatch until echo seen" {
     s.col = 0;
     s.write("Password: ");
     p.confirm(s.view());
-    try testing.expect(!p.typed(.{ .char = 'x' }, s.context()));
+    try testing.expect(!p.typed(.{ .char = 'x' }, s.context(), 0));
     try testing.expectEqual(@as(usize, 0), p.guesses().len);
 
     // Re-disable, then show echoed text: prediction comes back.
@@ -379,7 +410,7 @@ test "predict disables after mismatch until echo seen" {
     defer q.deinit();
     var t: FakeScreen = .{};
     t.write("Password: ");
-    try testing.expect(q.typed(.{ .char = 'a' }, t.context()));
+    try testing.expect(q.typed(.{ .char = 'a' }, t.context(), 0));
     t.row = 1;
     t.col = 0;
     t.write("Sorry.");
@@ -387,10 +418,10 @@ test "predict disables after mismatch until echo seen" {
     t.row = 2;
     t.col = 0;
     t.write("$ ");
-    try testing.expect(!q.typed(.{ .char = 'l' }, t.context()));
+    try testing.expect(!q.typed(.{ .char = 'l' }, t.context(), 0));
     t.write("l");
     q.confirm(t.view());
-    try testing.expect(q.typed(.{ .char = 's' }, t.context()));
+    try testing.expect(q.typed(.{ .char = 's' }, t.context(), 0));
     try testing.expectEqualSlices(Guess, &.{
         .{ .row = 2, .col = 3, .char = 's' },
     }, q.guesses());
@@ -401,11 +432,11 @@ test "predict skips when rtt short" {
     defer p.deinit();
     p.setRtt(20);
     var s: FakeScreen = .{};
-    try testing.expect(!p.typed(.{ .char = 'a' }, s.context()));
+    try testing.expect(!p.typed(.{ .char = 'a' }, s.context(), 0));
     try testing.expectEqual(@as(usize, 0), p.guesses().len);
 
     p.setRtt(prediction_min_rtt_ms);
-    try testing.expect(p.typed(.{ .char = 'a' }, s.context()));
+    try testing.expect(p.typed(.{ .char = 'a' }, s.context(), 0));
 }
 
 test "predict backspace and arrows on current line" {
@@ -414,31 +445,31 @@ test "predict backspace and arrows on current line" {
     var s: FakeScreen = .{};
     s.write("$ ");
 
-    try testing.expect(p.typed(.{ .char = 'a' }, s.context()));
-    try testing.expect(p.typed(.{ .char = 'b' }, s.context()));
-    try testing.expect(p.typed(.{ .backspace = {} }, s.context()));
+    try testing.expect(p.typed(.{ .char = 'a' }, s.context(), 0));
+    try testing.expect(p.typed(.{ .char = 'b' }, s.context(), 0));
+    try testing.expect(p.typed(.{ .backspace = {} }, s.context(), 0));
     try testing.expectEqualSlices(Guess, &.{
         .{ .row = 0, .col = 2, .char = 'a' },
     }, p.guesses());
     try testing.expectEqual(Cursor{ .row = 0, .col = 3 }, p.cursor().?);
 
     // Left and right move the predicted cursor within the line.
-    try testing.expect(p.typed(.{ .left = {} }, s.context()));
+    try testing.expect(p.typed(.{ .left = {} }, s.context(), 0));
     try testing.expectEqual(Cursor{ .row = 0, .col = 2 }, p.cursor().?);
-    try testing.expect(p.typed(.{ .right = {} }, s.context()));
+    try testing.expect(p.typed(.{ .right = {} }, s.context(), 0));
     try testing.expectEqual(Cursor{ .row = 0, .col = 3 }, p.cursor().?);
 
     // Right past the end of the typed text is not predicted.
-    try testing.expect(!p.typed(.{ .right = {} }, s.context()));
+    try testing.expect(!p.typed(.{ .right = {} }, s.context(), 0));
 
     // Left at column zero is not predicted.
     var q = testPredictor();
     defer q.deinit();
     const t: FakeScreen = .{};
-    try testing.expect(!q.typed(.{ .left = {} }, t.context()));
+    try testing.expect(!q.typed(.{ .left = {} }, t.context(), 0));
 
     // Other keys clear the guesses and start a new epoch.
-    try testing.expect(!p.typed(.{ .other = {} }, s.context()));
+    try testing.expect(!p.typed(.{ .other = {} }, s.context(), 0));
     try testing.expectEqual(@as(usize, 0), p.guesses().len);
 }
 
@@ -447,12 +478,102 @@ test "predict stops at line end" {
     defer p.deinit();
     var s: FakeScreen = .{};
     s.col = 18;
-    try testing.expect(p.typed(.{ .char = 'a' }, s.context()));
+    try testing.expect(p.typed(.{ .char = 'a' }, s.context(), 0));
     // The guess would land at col 19 == cols - 1.
-    try testing.expect(!p.typed(.{ .char = 'b' }, s.context()));
+    try testing.expect(!p.typed(.{ .char = 'b' }, s.context(), 0));
     s.col = 19;
     var q = testPredictor();
     defer q.deinit();
-    try testing.expect(!q.typed(.{ .char = 'b' }, s.context()));
+    try testing.expect(!q.typed(.{ .char = 'b' }, s.context(), 0));
     try testing.expectEqual(@as(usize, 0), q.guesses().len);
+}
+
+test "password prompt hides guesses after expiry" {
+    var p = testPredictor();
+    defer p.deinit();
+    var s: FakeScreen = .{};
+    s.write("Password: ");
+    try testing.expect(p.typed(.{ .char = 'h' }, s.context(), 1000));
+    try testing.expect(p.typed(.{ .char = 'u' }, s.context(), 1010));
+
+    // Not yet old enough: 2 x 100 ms + margin.
+    p.expire(1000 + 2 * 100 + expiry_margin_ms);
+    try testing.expectEqual(@as(usize, 2), p.guesses().len);
+
+    // No output ever arrives.
+    p.expire(1000 + 2 * 100 + expiry_margin_ms + 1);
+    try testing.expectEqual(@as(usize, 0), p.guesses().len);
+    try testing.expect(p.cursor() == null);
+
+    // Still off: more typing is not shown.
+    try testing.expect(!p.typed(.{ .char = 'n' }, s.context(), 1500));
+    try testing.expectEqual(@as(usize, 0), p.guesses().len);
+}
+
+test "predict left needs typed text" {
+    var p = testPredictor();
+    defer p.deinit();
+    var s: FakeScreen = .{};
+    s.write("$ ");
+
+    // Nothing typed: left would move into the prompt.
+    try testing.expect(!p.typed(.{ .left = {} }, s.context(), 0));
+    try testing.expect(p.cursor() == null);
+
+    try testing.expect(p.typed(.{ .char = 'a' }, s.context(), 0));
+    try testing.expect(p.typed(.{ .left = {} }, s.context(), 0));
+    try testing.expectEqual(Cursor{ .row = 0, .col = 2 }, p.cursor().?);
+
+    // At the first guess's column: no further left.
+    try testing.expect(!p.typed(.{ .left = {} }, s.context(), 0));
+    try testing.expectEqual(@as(usize, 0), p.guesses().len);
+}
+
+test "predict skips wide and combining characters" {
+    var p = testPredictor();
+    defer p.deinit();
+    var s: FakeScreen = .{};
+    s.write("$ ");
+    try testing.expect(p.typed(.{ .char = 'a' }, s.context(), 0));
+    // A wide CJK character clears and makes no guess.
+    try testing.expect(!p.typed(.{ .char = 0x4E2D }, s.context(), 0));
+    try testing.expectEqual(@as(usize, 0), p.guesses().len);
+    // A combining acute accent too.
+    try testing.expect(!p.typed(.{ .char = 0x0301 }, s.context(), 0));
+    try testing.expectEqual(@as(usize, 0), p.guesses().len);
+}
+
+test "predict mismatch when a glyph is drawn over the guess" {
+    var p = testPredictor();
+    defer p.deinit();
+    var s: FakeScreen = .{};
+    s.write("Password: ");
+    try testing.expect(p.typed(.{ .char = 'h' }, s.context(), 0));
+    // The program draws a mask over the cell and leaves the cursor in place.
+    s.cells[0][10] = '*';
+    p.confirm(s.view());
+    try testing.expectEqual(@as(usize, 0), p.guesses().len);
+    try testing.expect(!p.typed(.{ .char = 'u' }, s.context(), 0));
+}
+
+test "predict refuses a char after a left arrow" {
+    var p = testPredictor();
+    defer p.deinit();
+    var s: FakeScreen = .{};
+    s.write("$ ");
+    try testing.expect(p.typed(.{ .char = 'a' }, s.context(), 0));
+    try testing.expect(p.typed(.{ .char = 'b' }, s.context(), 0));
+    try testing.expect(p.typed(.{ .left = {} }, s.context(), 0));
+    try testing.expect(!p.typed(.{ .char = 'x' }, s.context(), 0));
+    try testing.expectEqual(@as(usize, 0), p.guesses().len);
+}
+
+test "predict refuses backspace with nothing pending" {
+    var p = testPredictor();
+    defer p.deinit();
+    var s: FakeScreen = .{};
+    s.write("$ ls");
+    try testing.expect(!p.typed(.{ .backspace = {} }, s.context(), 0));
+    try testing.expectEqual(@as(usize, 0), p.guesses().len);
+    try testing.expect(p.cursor() == null);
 }
