@@ -20,6 +20,7 @@ const control = @import("control.zig");
 const output = @import("output.zig");
 const PendingRemainder = @import("pending.zig").Remainder;
 const resize = @import("resize.zig");
+const predict = @import("../predict.zig");
 
 const log = std.log.scoped(.terminal_tmux_viewer);
 
@@ -303,6 +304,12 @@ pub const Viewer = struct {
 
     /// A `hydration_recheck` is queued and hasn't been answered.
     hydration_recheck_queued: bool = false,
+
+    /// Local echo prediction for typed keys (see `predict.zig`). The host
+    /// turns it off with the user's setting and feeds the round trip it
+    /// measures; below `predict.prediction_min_rtt_ms` nothing is guessed.
+    prediction_enabled: bool = true,
+    prediction_rtt_ms: u32 = 0,
 
     /// The arena used for the prior action allocated state. This contains
     /// the contents for the actions as well as the actions slice itself.
@@ -599,6 +606,11 @@ pub const Viewer = struct {
         /// See `PaneChange.render_hold_generation`.
         render_hold_generation: u64 = 0,
 
+        /// Guesses at the echo of keys typed into the pane, checked against
+        /// its live output. What it shows is published to the terminal
+        /// owner's `prediction` for the renderer, under the terminal lock.
+        predictor: predict.Predictor,
+
         /// Times tmux refused one of this pane's own first-hydration
         /// captures. A pane it refuses has closed and isn't listed again, so
         /// one it lists after refusing it twice is a real failure. A capture
@@ -675,6 +687,7 @@ pub const Viewer = struct {
             self.* = .{
                 .terminal_owner = terminal_owner,
                 .stream = terminalStream(&terminal_owner.terminal),
+                .predictor = .init(alloc),
             };
             return self;
         }
@@ -709,6 +722,37 @@ pub const Viewer = struct {
             } else return;
             self.pending_remainder = null;
             self.stream.nextSlice(rest);
+        }
+
+        /// Check the guesses against the pane's terminal after output and
+        /// publish what is left. The caller holds the pane's terminal lock.
+        fn confirmPredictionLocked(self: *Pane) void {
+            const t = &self.terminal_owner.terminal;
+            const screen = t.screens.active;
+            self.predictor.confirm(.{
+                .alternate_screen = t.screens.active_key == .alternate,
+                .cursor_row = screen.cursor.y,
+                .cursor_col = screen.cursor.x,
+                .cellAt = &cellAt,
+                .ctx = screen,
+            });
+            _ = self.terminal_owner.prediction.publish(&self.predictor);
+        }
+
+        /// Forget every guess, as after a recapture replaced the screen.
+        /// The caller holds the pane's terminal lock.
+        fn resetPredictionLocked(self: *Pane) void {
+            self.predictor.reset();
+            _ = self.terminal_owner.prediction.clear();
+        }
+
+        fn cellAt(ctx: *const anyopaque, row: u16, col: u16) u21 {
+            const screen: *const Screen = @ptrCast(@alignCast(ctx));
+            const cell = screen.pages.getCell(.{ .active = .{
+                .x = col,
+                .y = row,
+            } }) orelse return 0;
+            return cell.cell.codepoint();
         }
 
         /// The pane's report for a `pane_changed` action. The caller holds
@@ -749,10 +793,96 @@ pub const Viewer = struct {
             self.replay.deinit(alloc);
             self.snapshot.deinit(alloc);
             self.stream.deinit();
+            self.predictor.deinit();
             self.terminal_owner.release();
             alloc.destroy(self);
         }
     };
+
+    /// The result of `expirePredictions`.
+    pub const PredictionTick = struct {
+        /// A pane's drawn guesses changed and it should be redrawn.
+        changed: bool,
+        /// Guesses remain, so expiry should run again.
+        pending: bool,
+    };
+
+    pub fn setPredictionRtt(self: *Viewer, rtt_ms: u32) void {
+        self.prediction_rtt_ms = rtt_ms;
+    }
+
+    /// Turn prediction on or off. Off clears every pane's guesses.
+    pub fn setPredictionEnabled(self: *Viewer, enabled: bool) void {
+        self.prediction_enabled = enabled;
+        if (enabled) return;
+        for (self.panes.values()) |pane| {
+            const owner = pane.terminal_owner;
+            owner.mutex.lockUncancelable(owner.terminal.io());
+            defer owner.mutex.unlock(owner.terminal.io());
+            pane.resetPredictionLocked();
+        }
+    }
+
+    /// Bytes the user typed into `pane_id`, about to be sent, at `now_ms`
+    /// on a monotonic clock. Returns whether the pane's drawn guesses
+    /// changed. A payload holding more than one key, such as a paste or a
+    /// bracketed paste, is not guessed and starts a new epoch.
+    pub fn typedInput(
+        self: *Viewer,
+        pane_id: usize,
+        bytes: []const u8,
+        now_ms: u64,
+    ) bool {
+        const key = predictionKey(bytes) orelse return false;
+        return self.typedKey(pane_id, key, now_ms);
+    }
+
+    /// Text pasted into `pane_id`. It is never guessed, and the screen
+    /// after it is unknown, so it starts a new epoch.
+    pub fn pastedInput(self: *Viewer, pane_id: usize, now_ms: u64) bool {
+        return self.typedKey(pane_id, .other, now_ms);
+    }
+
+    fn typedKey(
+        self: *Viewer,
+        pane_id: usize,
+        key: predict.Key,
+        now_ms: u64,
+    ) bool {
+        if (!self.prediction_enabled) return false;
+        const pane = self.panes.get(pane_id) orelse return false;
+        if (pane.phase != .live) return false;
+
+        const owner = pane.terminal_owner;
+        owner.mutex.lockUncancelable(owner.terminal.io());
+        defer owner.mutex.unlock(owner.terminal.io());
+        const t = &owner.terminal;
+        const screen = t.screens.active;
+        pane.predictor.setRtt(self.prediction_rtt_ms);
+        _ = pane.predictor.typed(key, .{
+            .alternate_screen = t.screens.active_key == .alternate,
+            .cursor_row = screen.cursor.y,
+            .cursor_col = screen.cursor.x,
+            .cols = t.cols,
+        }, now_ms);
+        return owner.prediction.publish(&pane.predictor);
+    }
+
+    /// Expire guesses whose echo is overdue. Run it on a timer while
+    /// guesses are pending, even with no output: a prompt that does not
+    /// echo (a password) never confirms them.
+    pub fn expirePredictions(self: *Viewer, now_ms: u64) PredictionTick {
+        var tick: PredictionTick = .{ .changed = false, .pending = false };
+        for (self.panes.values()) |pane| {
+            const owner = pane.terminal_owner;
+            owner.mutex.lockUncancelable(owner.terminal.io());
+            defer owner.mutex.unlock(owner.terminal.io());
+            pane.predictor.expire(now_ms);
+            if (owner.prediction.publish(&pane.predictor)) tick.changed = true;
+            if (pane.predictor.items.items.len > 0) tick.pending = true;
+        }
+        return tick;
+    }
 
     /// Initialize a new viewer.
     ///
@@ -3188,6 +3318,7 @@ pub const Viewer = struct {
         pane.utf8_carry.clear();
         pane.region_rows_baseline = t.region_rows_scrolled_out;
         pane.phase = .live;
+        pane.resetPredictionLocked();
 
         // tmux keeps the normal screen at the size it had when the program
         // entered the alternate screen and resizes it when the program
@@ -3269,6 +3400,7 @@ pub const Viewer = struct {
                 owner.mutex.lockUncancelable(owner.terminal.io());
                 defer owner.mutex.unlock(owner.terminal.io());
                 pane.nextOutput(data);
+                pane.confirmPredictionLocked();
                 const left_alternate = pane.primary_stale and
                     owner.terminal.screens.active_key == .primary;
                 if (left_alternate) {
@@ -3871,6 +4003,24 @@ const Command = union(enum) {
 };
 
 /// Format strings used for commands in our viewer.
+/// The one key `bytes` encodes, for the predictor. More than one key in a
+/// write (a paste burst, a bracketed paste, dictated text) is `.other`, so
+/// pasted text is never guessed. Null for no bytes.
+fn predictionKey(bytes: []const u8) ?predict.Key {
+    if (bytes.len == 0) return null;
+    if (bytes.len == 1) return switch (bytes[0]) {
+        0x7f, 0x08 => .backspace,
+        0x20...0x7e => .{ .char = bytes[0] },
+        else => .other,
+    };
+    if (std.mem.eql(u8, bytes, "\x1b[D") or std.mem.eql(u8, bytes, "\x1bOD")) return .left;
+    if (std.mem.eql(u8, bytes, "\x1b[C") or std.mem.eql(u8, bytes, "\x1bOC")) return .right;
+    const len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return .other;
+    if (len != bytes.len) return .other;
+    const cp = std.unicode.utf8Decode(bytes) catch return .other;
+    return .{ .char = cp };
+}
+
 const Format = struct {
     /// The variables included in this format, in order.
     vars: []const output.Variable,
@@ -7867,4 +8017,129 @@ test "a detour and a recapture keep the program's pen" {
         testOutput(&viewer, 1, "Y");
         try expectCellForeground(pane, 3, 0, 1);
     }
+}
+
+fn expectGuesses(pane: *Viewer.Pane, expected: []const predict.Guess) !void {
+    try testing.expectEqualSlices(predict.Guess, expected, pane.predictor.guesses());
+    const owner = pane.terminal_owner;
+    try testing.expectEqualSlices(predict.Guess, expected, owner.prediction.slice());
+}
+
+test "viewer prediction confirmed by output" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try testLivePane(&viewer, 1, 20, 3, "$ ");
+    viewer.setPredictionRtt(200);
+
+    try testing.expect(viewer.typedInput(1, "a", 1000));
+    try expectGuesses(pane, &.{.{ .row = 0, .col = 2, .char = 'a' }});
+    try testing.expectEqual(predict.Cursor{ .row = 0, .col = 3 }, pane.terminal_owner.prediction.cursor.?);
+
+    testOutput(&viewer, 1, "a");
+    try expectGuesses(pane, &.{});
+    try testing.expect(pane.terminal_owner.prediction.cursor == null);
+    try expectCellChar(pane, 2, 0, 'a');
+}
+
+test "viewer prediction reset on recapture" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testRecaptureWith(&viewer, "", "$ ");
+    viewer.setPredictionRtt(200);
+    try testing.expect(viewer.typedInput(1, "a", 1000));
+    try testing.expectEqual(1, pane.predictor.guesses().len);
+
+    try viewer.refreshPane(1, TestAcceptPause{});
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "%1;20;3;3;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;zsh;/tmp");
+    for ([_][]const u8{ "", "", "$ ", "", "" }) |reply| _ = testComplete(&viewer, reply);
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    try expectGuesses(pane, &.{});
+}
+
+test "viewer prediction expires without output" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try testLivePane(&viewer, 1, 20, 3, "Password: ");
+    viewer.setPredictionRtt(200);
+
+    try testing.expect(viewer.typedInput(1, "s", 1000));
+    try testing.expectEqual(
+        Viewer.PredictionTick{ .changed = false, .pending = true },
+        viewer.expirePredictions(1100),
+    );
+    try testing.expectEqual(1, pane.predictor.guesses().len);
+
+    // 2 x 200 + 50 ms later, with no echo, the guess is a mismatch.
+    try testing.expectEqual(
+        Viewer.PredictionTick{ .changed = true, .pending = false },
+        viewer.expirePredictions(1451),
+    );
+    try expectGuesses(pane, &.{});
+
+    // Off until echo is seen: the next key at the prompt draws nothing.
+    try testing.expect(!viewer.typedInput(1, "e", 1500));
+    try expectGuesses(pane, &.{});
+}
+
+test "viewer does not predict a paste" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try testLivePane(&viewer, 1, 20, 3, "$ ");
+    viewer.setPredictionRtt(200);
+
+    try testing.expect(!viewer.typedInput(1, "\x1b[200~ls\x1b[201~", 1000));
+    try expectGuesses(pane, &.{});
+    try testing.expect(!viewer.typedInput(1, "ls -la", 1000));
+    try expectGuesses(pane, &.{});
+
+    // A burst after a guess starts a new epoch, clearing it.
+    try testing.expect(viewer.typedInput(1, "l", 1000));
+    try testing.expect(viewer.typedInput(1, "pasted", 1000));
+    try expectGuesses(pane, &.{});
+}
+
+test "viewer prediction off draws no guesses" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try testLivePane(&viewer, 1, 20, 3, "$ ");
+    viewer.setPredictionRtt(200);
+    try testing.expect(viewer.typedInput(1, "a", 1000));
+
+    viewer.setPredictionEnabled(false);
+    try expectGuesses(pane, &.{});
+    try testing.expect(!viewer.typedInput(1, "b", 1000));
+    try expectGuesses(pane, &.{});
+
+    viewer.setPredictionEnabled(true);
+    try testing.expect(viewer.typedInput(1, "c", 1000));
+    try testing.expectEqual(1, pane.predictor.guesses().len);
+}
+
+test "viewer predicts nothing on the alternate screen" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try testLivePane(&viewer, 1, 20, 3, "$ vim\r\n\x1b[?1049h");
+    viewer.setPredictionRtt(200);
+
+    try testing.expect(!viewer.typedInput(1, "i", 1000));
+    try expectGuesses(pane, &.{});
+}
+
+test "viewer prediction keys" {
+    try testing.expectEqual(predict.Key{ .char = 'a' }, predictionKey("a").?);
+    try testing.expectEqual(predict.Key{ .char = 0xe9 }, predictionKey("\xc3\xa9").?);
+    try testing.expectEqual(predict.Key.backspace, predictionKey("\x7f").?);
+    try testing.expectEqual(predict.Key.backspace, predictionKey("\x08").?);
+    try testing.expectEqual(predict.Key.left, predictionKey("\x1b[D").?);
+    try testing.expectEqual(predict.Key.right, predictionKey("\x1bOC").?);
+    try testing.expectEqual(predict.Key.other, predictionKey("\r").?);
+    try testing.expectEqual(predict.Key.other, predictionKey("ab").?);
+    try testing.expectEqual(predict.Key.other, predictionKey("\x1b[200~a\x1b[201~").?);
+    try testing.expect(predictionKey("") == null);
 }

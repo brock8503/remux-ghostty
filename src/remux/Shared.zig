@@ -9,12 +9,16 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Terminal = @import("../terminal/Terminal.zig");
+const predict = @import("predict.zig");
 
 alloc: Allocator,
 ref_count: std.atomic.Value(usize),
 renderer_claimed: std.atomic.Value(bool),
 mutex: std.Io.Mutex = .init,
 terminal: Terminal,
+/// Typed text guessed onto the terminal before its echo arrives, drawn over
+/// it by the renderer. Guarded by `mutex` like the terminal.
+prediction: predict.Overlay = .{},
 
 pub const ClaimRendererError = error{RendererAlreadyClaimed};
 

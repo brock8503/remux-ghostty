@@ -1806,6 +1806,24 @@ GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_end_render_hold(
     ghostty_tmux_client_t,
     uint64_t);
 
+// Local echo prediction. Keys sent with send_pane_input are guessed onto the
+// pane's terminal before their echo arrives, once the round trip set here is
+// 30 ms or more, and drawn with a faint underline. set_prediction(false)
+// clears every guess. expire_predictions drops guesses whose echo is overdue
+// (2 x RTT + 50 ms) on the client's own clock: call it every 50 to 100 ms
+// while it reports pending, even with no output, and redraw the pane surfaces
+// when it reports changed. Wake a pane's renderer after sending it a key.
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_set_rtt(
+    ghostty_tmux_client_t,
+    uint32_t);
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_set_prediction(
+    ghostty_tmux_client_t,
+    bool);
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_expire_predictions(
+    ghostty_tmux_client_t,
+    bool* changed,
+    bool* pending);
+
 // A retained pane terminal is the canonical Ghostty terminal owned by the
 // control client, not a copy. It may outlive its pane and client and must be
 // released exactly once by the caller.

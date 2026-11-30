@@ -517,6 +517,40 @@ export fn ghostty_tmux_client_end_render_hold(
     return .ok;
 }
 
+/// The round trip the host measures, in milliseconds, for local echo
+/// prediction. Below 30 ms nothing is guessed.
+export fn ghostty_tmux_client_set_rtt(client: ?*Client, rtt_ms: u32) Result {
+    const value = client orelse return .invalid_input;
+    value.control.setPredictionRtt(rtt_ms);
+    return .ok;
+}
+
+/// Turn local echo prediction on (the default) or off. Off clears every
+/// pane's guesses; redraw the panes after.
+export fn ghostty_tmux_client_set_prediction(client: ?*Client, enabled: bool) Result {
+    const value = client orelse return .invalid_input;
+    value.control.setPredictionEnabled(enabled);
+    return .ok;
+}
+
+/// Expire guesses whose echo is overdue, on the client's own monotonic
+/// clock (the one typed keys are timed on). Call it every 50 to 100 ms
+/// while `pending_out` says guesses remain, output or not. `changed_out`
+/// says a pane's drawn guesses changed, so its surface should redraw.
+export fn ghostty_tmux_client_expire_predictions(
+    client: ?*Client,
+    changed_out: ?*bool,
+    pending_out: ?*bool,
+) Result {
+    const value = client orelse return .invalid_input;
+    const changed = changed_out orelse return .invalid_input;
+    const pending = pending_out orelse return .invalid_input;
+    const tick = value.control.expirePredictions();
+    changed.* = tick.changed;
+    pending.* = tick.pending;
+    return .ok;
+}
+
 export fn ghostty_tmux_client_retain_pane_terminal(
     client: ?*Client,
     pane_id: u64,
@@ -1189,6 +1223,41 @@ test "tmux C client pane input validation and action mapping" {
         "pane input rejected",
         context.input_failure_body[0..context.input_failure_len],
     );
+}
+
+test "tmux C client prediction boundary" {
+    const testing = std.testing;
+    var changed = true;
+    var pending = true;
+    try testing.expectEqual(Result.invalid_input, ghostty_tmux_client_set_rtt(null, 200));
+    try testing.expectEqual(Result.invalid_input, ghostty_tmux_client_set_prediction(null, true));
+    try testing.expectEqual(
+        Result.invalid_input,
+        ghostty_tmux_client_expire_predictions(null, &changed, &pending),
+    );
+
+    var context: TestContext = .{};
+    var config = testConfig(&context);
+    var out: ?*Client = null;
+    try testing.expectEqual(Result.ok, ghostty_tmux_client_new(&config, &out));
+    const client = out.?;
+    defer testing.expectEqual(Result.ok, ghostty_tmux_client_free(client)) catch
+        @panic("tmux client cleanup failed");
+    context.client = client;
+
+    try testing.expectEqual(
+        Result.invalid_input,
+        ghostty_tmux_client_expire_predictions(client, null, &pending),
+    );
+    try testing.expectEqual(Result.ok, ghostty_tmux_client_set_rtt(client, 200));
+    try testing.expectEqual(200, client.control.viewer.prediction_rtt_ms);
+    try testing.expectEqual(Result.ok, ghostty_tmux_client_set_prediction(client, false));
+    try testing.expect(!client.control.viewer.prediction_enabled);
+    try testing.expectEqual(
+        Result.ok,
+        ghostty_tmux_client_expire_predictions(client, &changed, &pending),
+    );
+    try testing.expect(!changed and !pending);
 }
 
 test "tmux C client pane paste" {

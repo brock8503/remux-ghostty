@@ -250,6 +250,7 @@ pub fn init(self: *TerminalSurface, opts: Options) !font.Metrics {
         .rt_surface = opts.rt_surface,
         .terminal = &shared.terminal,
         .mutex = &shared.mutex,
+        .prediction = &shared.prediction,
         .prepared_layout = opts.prepared_layout,
         .size = &self.size,
         .event_sink = opts.event_sink,

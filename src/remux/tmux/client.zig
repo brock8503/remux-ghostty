@@ -333,7 +333,28 @@ pub const ControlClient = struct {
         if (!self.viewer.panes.contains(pane_id)) return error.PaneUnknown;
         if (bytes.len == 0) return;
 
+        _ = self.viewer.typedInput(pane_id, bytes, self.nowMs());
         _ = try self.enqueuePaneInput(.input, pane_id, bytes);
+    }
+
+    /// The monotonic clock prediction is timed on, in milliseconds.
+    pub fn nowMs(self: *const ControlClient) u64 {
+        const ns = std.Io.Timestamp.now(self.viewer.io, .awake).nanoseconds;
+        return @intCast(@max(0, @divTrunc(ns, std.time.ns_per_ms)));
+    }
+
+    /// The round trip the host measured, for local echo prediction.
+    pub fn setPredictionRtt(self: *ControlClient, rtt_ms: u32) void {
+        self.viewer.setPredictionRtt(rtt_ms);
+    }
+
+    pub fn setPredictionEnabled(self: *ControlClient, enabled: bool) void {
+        self.viewer.setPredictionEnabled(enabled);
+    }
+
+    /// See `Viewer.expirePredictions`; timed on `nowMs`.
+    pub fn expirePredictions(self: *ControlClient) Viewer.PredictionTick {
+        return self.viewer.expirePredictions(self.nowMs());
     }
 
     /// Send already-encoded terminal bytes to one known pane and return the
@@ -348,6 +369,7 @@ pub const ControlClient = struct {
         if (!self.viewer.panes.contains(pane_id)) return error.PaneUnknown;
         if (bytes.len == 0) return error.InvalidInput;
 
+        _ = self.viewer.typedInput(pane_id, bytes, self.nowMs());
         return self.enqueuePaneInput(.host, pane_id, bytes);
     }
 
@@ -389,6 +411,7 @@ pub const ControlClient = struct {
         if (bytes.len == 0 or !std.unicode.utf8ValidateSlice(bytes)) {
             return error.InvalidInput;
         }
+        _ = self.viewer.pastedInput(pane_id, self.nowMs());
 
         // The commands are copied into the channel as they are queued.
         var arena_state: std.heap.ArenaAllocator = .init(self.channel.alloc);

@@ -19,6 +19,7 @@ const isCovering = cellpkg.isCovering;
 const rowNeverExtendBg = @import("row.zig").neverExtendBg;
 const Overlay = @import("Overlay.zig");
 const remux_frame_rows = @import("../remux/frame_rows.zig");
+const remux_predict = @import("../remux/predict.zig");
 const imagepkg = @import("image.zig");
 const ImageState = imagepkg.State;
 const shadertoy = @import("shadertoy.zig");
@@ -393,6 +394,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// Remux: the cursor as of the cells last rebuilt (frame_rows.zig).
         remux_cursor: remux_frame_rows.Cursor = .{},
+        /// Remux: the typed-text guesses drawn with the cells last rebuilt
+        /// (predict.zig), copied with the terminal state.
+        remux_prediction: remux_predict.Overlay = .{},
+        /// The viewport row of the active area's top row as of that copy,
+        /// or null while the cursor is out of view (guesses are not drawn).
+        remux_prediction_top: ?isize = null,
         /// Presentation rows the host draws below the canonical grid, under
         /// its own chrome. See `overscanBelow`.
         bottom_overscan_rows: terminal.size.CellCountInt = 0,
@@ -1618,6 +1625,34 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         &self.terminal_state,
                         state.terminal.screens.active,
                     )) |viewport| self.terminal_state.cursor.viewport = viewport;
+                }
+
+                // Remux: copy the predicted echo with the cells it covers.
+                // Guesses are drawn on top of rebuilt rows, so while there
+                // are any (and on the frame they go) every row is rebuilt.
+                if (state.remux_prediction) |overlay| remux: {
+                    const had = self.remux_prediction.len > 0;
+                    if (overlay.generation != self.remux_prediction.generation) {
+                        self.remux_prediction = overlay.*;
+                        self.terminal_state.dirty = .full;
+                    }
+                    if (had or self.remux_prediction.len > 0) self.terminal_state.dirty = .full;
+                    const vp = self.terminal_state.cursor.viewport orelse {
+                        self.remux_prediction_top = null;
+                        break :remux;
+                    };
+                    const top = @as(isize, vp.y) - @as(isize, self.terminal_state.cursor.active.y);
+                    self.remux_prediction_top = top;
+
+                    // Draw the cursor where the typed keys will leave it.
+                    const c = self.remux_prediction.cursor orelse break :remux;
+                    const y = top + @as(isize, c.row);
+                    if (y < 0 or y >= self.render_rows or c.col >= self.terminal_state.cols) break :remux;
+                    self.terminal_state.cursor.viewport = .{
+                        .x = @intCast(c.col),
+                        .y = @intCast(y),
+                        .wide_tail = false,
+                    };
                 }
 
                 // If our terminal state is dirty at all we need to redo
@@ -3099,6 +3134,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 }
             }
 
+            // Remux: the predicted echo, over the rows just rebuilt (all
+            // of them while there are guesses; see updateFrame).
+            if (self.remux_prediction_top) |top| {
+                for (self.remux_prediction.slice()) |g| {
+                    const y = top + @as(isize, g.row);
+                    if (y < 0 or y >= self.cells.size.rows or g.col >= self.cells.size.columns) continue;
+                    self.addPredictionCell(
+                        g.char,
+                        .{ .x = g.col, .y = @intCast(y) },
+                        state.colors.foreground,
+                    ) catch |err| {
+                        log.warn("error building prediction cell err={}", .{err});
+                    };
+                }
+            }
+
             // Update that our cells rebuilt
             self.cells_rebuilt = true;
 
@@ -3855,6 +3906,40 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (cp.wide and coord.x < self.cells.size.columns - 1) {
                 try self.addUnderline(@intCast(coord.x + 1), @intCast(coord.y), .single, screen_fg, 255);
             }
+        }
+
+        /// Remux: one guessed character, in the foreground color with a
+        /// faint underline (60% alpha) that marks it as not yet echoed.
+        fn addPredictionCell(
+            self: *Self,
+            codepoint: u21,
+            coord: terminal.Coordinate,
+            screen_fg: terminal.color.RGB,
+        ) !void {
+            const render = (try self.font_grid.renderCodepoint(
+                self.alloc,
+                codepoint,
+                .regular,
+                .text,
+                .{
+                    .grid_metrics = self.grid_metrics,
+                    .thicken = self.config.font_thicken,
+                    .thicken_strength = self.config.font_thicken_strength,
+                },
+            )) orelse return;
+
+            try self.cells.add(self.alloc, .text, .{
+                .atlas = .grayscale,
+                .grid_pos = .{ @intCast(coord.x), @intCast(coord.y) },
+                .color = .{ screen_fg.r, screen_fg.g, screen_fg.b, 255 },
+                .glyph_pos = .{ render.glyph.atlas_x, render.glyph.atlas_y },
+                .glyph_size = .{ render.glyph.width, render.glyph.height },
+                .bearings = .{
+                    @intCast(render.glyph.offset_x),
+                    @intCast(render.glyph.offset_y),
+                },
+            });
+            try self.addUnderline(@intCast(coord.x), @intCast(coord.y), .single, screen_fg, 153);
         }
 
         /// Sync the atlas data to the given texture. This copies the bytes

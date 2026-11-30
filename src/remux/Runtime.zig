@@ -27,6 +27,8 @@ pub const Options = struct {
     rt_surface: *apprt.RendererSurface,
     terminal: *terminal.Terminal,
     mutex: *std.Io.Mutex,
+    /// Guarded by `mutex`, like the terminal. See `renderer.State`.
+    prediction: ?*const @import("predict.zig").Overlay = null,
     prepared_layout: *PreparedLayout,
     size: *rendererpkg.Size,
     event_sink: rendererpkg.EventSink,
@@ -120,6 +122,7 @@ pub fn init(self: *Runtime, opts: Options) !font.Metrics {
     self.state = .{
         .terminal = opts.terminal,
         .mutex = opts.mutex,
+        .remux_prediction = opts.prediction,
     };
     self.thread = try rendererpkg.Thread.init(
         opts.alloc,

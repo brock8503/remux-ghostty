@@ -273,6 +273,50 @@ pub const Predictor = struct {
     }
 };
 
+/// The guesses a renderer draws, copied out of a `Predictor` by whoever owns
+/// it and read by the renderer under the terminal's lock. Fixed size, so
+/// publishing never allocates; guesses past `capacity` are not drawn.
+pub const Overlay = struct {
+    pub const capacity = 256;
+
+    items: [capacity]Guess = undefined,
+    len: u16 = 0,
+    cursor: ?Cursor = null,
+    /// Changes whenever what is drawn changes.
+    generation: u64 = 0,
+
+    pub fn slice(self: *const Overlay) []const Guess {
+        return self.items[0..self.len];
+    }
+
+    /// Copy what `predictor` shows. Returns whether it changed.
+    pub fn publish(self: *Overlay, predictor: *const Predictor) bool {
+        const shown = predictor.guesses();
+        const n: u16 = @intCast(@min(shown.len, capacity));
+        const next_cursor = predictor.cursor();
+        if (n == self.len and std.meta.eql(next_cursor, self.cursor) and
+            same(shown[0..n], self.slice())) return false;
+        @memcpy(self.items[0..n], shown[0..n]);
+        self.len = n;
+        self.cursor = next_cursor;
+        self.generation +%= 1;
+        return true;
+    }
+
+    fn same(a: []const Guess, b: []const Guess) bool {
+        for (a, b) |x, y| if (!std.meta.eql(x, y)) return false;
+        return true;
+    }
+
+    pub fn clear(self: *Overlay) bool {
+        if (self.len == 0 and self.cursor == null) return false;
+        self.len = 0;
+        self.cursor = null;
+        self.generation +%= 1;
+        return true;
+    }
+};
+
 /// Whether the guess cell lies strictly before the cursor in reading order,
 /// meaning output has moved the cursor past it.
 fn before(g: Guess, c: Cursor) bool {
@@ -576,4 +620,20 @@ test "predict refuses backspace with nothing pending" {
     try testing.expect(!p.typed(.{ .backspace = {} }, s.context(), 0));
     try testing.expectEqual(@as(usize, 0), p.guesses().len);
     try testing.expect(p.cursor() == null);
+}
+
+test "predict overlay publishes only changes" {
+    var p = Predictor.init(testing.allocator);
+    defer p.deinit();
+    p.setRtt(200);
+    var overlay: Overlay = .{};
+    try testing.expect(!overlay.publish(&p));
+    const ctx: Context = .{ .alternate_screen = false, .cursor_row = 0, .cursor_col = 2, .cols = 20 };
+    try testing.expect(p.typed(.{ .char = 'a' }, ctx, 0));
+    try testing.expect(overlay.publish(&p));
+    try testing.expectEqual(1, overlay.slice().len);
+    try testing.expectEqual(Cursor{ .row = 0, .col = 3 }, overlay.cursor.?);
+    try testing.expect(!overlay.publish(&p));
+    try testing.expect(overlay.clear());
+    try testing.expect(!overlay.clear());
 }
