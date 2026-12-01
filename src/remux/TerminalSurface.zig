@@ -295,6 +295,7 @@ pub fn updateConfig(
     self.explicit_padding = prepared.explicit_padding;
     self.padding_balance = prepared.padding_balance;
     self.size = prepared.size;
+    self.syncTerminalCellPixels();
     old_interaction_config.deinit(self.alloc);
 
     self.runtime.setFontGrid(prepared.font_grid_key, prepared.font_grid);
@@ -376,6 +377,19 @@ pub fn resize(self: *TerminalSurface, screen: rendererpkg.ScreenSize) !void {
 
     try self.queueAndWake(.{ .resize = size });
     self.size = size;
+    self.syncTerminalCellPixels();
+}
+
+/// Give the terminal this surface's cell size in pixels. tmux sizes the
+/// terminal in cells only, and Kitty images need pixel geometry to place.
+fn syncTerminalCellPixels(self: *TerminalSurface) void {
+    const cell = self.size.cell;
+    if (cell.width == 0 or cell.height == 0) return;
+    self.shared.mutex.lockUncancelable(global.io());
+    defer self.shared.mutex.unlock(global.io());
+    const t = &self.shared.terminal;
+    t.width_px = std.math.mul(u32, t.cols, cell.width) catch std.math.maxInt(u32);
+    t.height_px = std.math.mul(u32, t.rows, cell.height) catch std.math.maxInt(u32);
 }
 
 /// Draw `rows` presentation rows below the canonical grid, for a host that
