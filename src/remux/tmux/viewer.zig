@@ -14,6 +14,13 @@ const SharedTerminal = @import("../Shared.zig");
 const Terminal = @import("../../terminal/Terminal.zig");
 const TerminalStream = @import("../../terminal/stream_terminal.zig").Stream;
 const passthrough = @import("passthrough.zig");
+
+/// The pixel size of one cell the surface gave `t`, kept across tmux's
+/// cell-only resizes so Kitty images keep their pixel geometry.
+fn keptCellSize(t: *const Terminal) @FieldType(Terminal.Resize, "cell_size_px") {
+    if (t.width_px == 0 or t.height_px == 0 or t.cols == 0 or t.rows == 0) return null;
+    return .{ .width = t.width_px / t.cols, .height = t.height_px / t.rows };
+}
 const mouse = @import("../../terminal/mouse.zig");
 const RGB = @import("../../terminal/color.zig").RGB;
 const Layout = @import("../../terminal/tmux/layout.zig").Layout;
@@ -2022,7 +2029,7 @@ pub const Viewer = struct {
             defer owner.mutex.unlock(owner.terminal.io());
             const t = &owner.terminal;
             if (t.cols == pane.layout_cols and t.rows == pane.layout_rows) continue;
-            try t.resize(self.alloc, .{ .cols = pane.layout_cols, .rows = pane.layout_rows });
+            try t.resize(self.alloc, .{ .cols = pane.layout_cols, .rows = pane.layout_rows, .cell_size_px = keptCellSize(t) });
             pane.stale = true;
             if (t.screens.active_key == .alternate) pane.primary_stale = true;
         }
@@ -2211,7 +2218,7 @@ pub const Viewer = struct {
                     const owner = pane.terminal_owner;
                     owner.mutex.lockUncancelable(owner.terminal.io());
                     defer owner.mutex.unlock(owner.terminal.io());
-                    try owner.terminal.resize(self.alloc, .{ .cols = cols, .rows = rows });
+                    try owner.terminal.resize(self.alloc, .{ .cols = cols, .rows = rows, .cell_size_px = keptCellSize(&owner.terminal) });
                     pane.stale = true;
                     try actions.append(arena_alloc, .{
                         .pane_changed = pane.changeLocked(after.pane_id),
@@ -2961,7 +2968,7 @@ pub const Viewer = struct {
                 screen.clearSelection();
             }
             t.screens.switchTo(active_key);
-            try t.resize(self.alloc, .{ .cols = cols, .rows = rows });
+            try t.resize(self.alloc, .{ .cols = cols, .rows = rows, .cell_size_px = keptCellSize(t) });
 
             // Snapshot replay starts at a fresh protocol boundary. The
             // canonical Terminal and SharedTerminal identities remain
@@ -2969,7 +2976,7 @@ pub const Viewer = struct {
             pane.stream.deinit();
             pane.stream = Pane.terminalStream(t);
         } else if (t.cols != cols or t.rows != rows) {
-            try t.resize(self.alloc, .{ .cols = cols, .rows = rows });
+            try t.resize(self.alloc, .{ .cols = cols, .rows = rows, .cell_size_px = keptCellSize(t) });
         }
 
         pane.active_screen = if (data.alternate_on) .alternate else .primary;
@@ -3508,7 +3515,7 @@ pub const Viewer = struct {
                         const terminal_owner = pane.terminal_owner;
                         terminal_owner.mutex.lockUncancelable(terminal_owner.terminal.io());
                         defer terminal_owner.mutex.unlock(terminal_owner.terminal.io());
-                        try terminal_owner.terminal.resize(gpa_alloc, .{ .cols = cols, .rows = rows });
+                        try terminal_owner.terminal.resize(gpa_alloc, .{ .cols = cols, .rows = rows, .cell_size_px = keptCellSize(&terminal_owner.terminal) });
                         if (pane.active_screen == .alternate) pane.primary_stale = true;
                     }
                     break :pane;

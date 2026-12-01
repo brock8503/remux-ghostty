@@ -343,6 +343,7 @@ pub const State = struct {
         var it = storage.placements.iterator();
         while (it.next()) |kv| {
             const p = kv.value_ptr;
+            log.warn("kitty_spike placement image_id={d} loc={s}", .{ kv.key_ptr.image_id, @tagName(p.location) });
 
             // Special logic based on location
             const origin: Origin = switch (p.location) {
@@ -583,15 +584,15 @@ pub const State = struct {
     ) PrepImageError!void {
         // Keep the native placement but do not create a renderer placement or
         // texture until the decoded bytes arrive.
-        if (image.data.isPending()) return;
+        if (image.data.isPending()) { log.warn("kitty_spike skip pending", .{}); return; }
 
         // An origin whose tracked content was pruned has no position.
-        if (origin.pin.garbage) return;
+        if (origin.pin.garbage) { log.warn("kitty_spike skip garbage", .{}); return; }
 
         // The size of the placement in grid cells. A zero size can
         // occur when pixel geometry is unavailable; nothing to place.
         const grid = p.gridSize(image.*, t);
-        if (grid.cols == 0 or grid.rows == 0) return;
+        if (grid.cols == 0 or grid.rows == 0) { log.warn("kitty_spike skip grid {d}x{d}", .{ grid.cols, grid.rows }); return; }
 
         // This is expensive but necessary.
         const origin_y = t.screens.active.pages.pointFromPin(
@@ -608,7 +609,7 @@ pub const State = struct {
         const img_right_x: i64 = img_left_x + grid.cols - 1;
 
         // If the placement isn't within our viewport then skip it.
-        if (img_top_y > bot_y or img_bot_y < top_y) return;
+        if (img_top_y > bot_y or img_bot_y < top_y) { log.warn("kitty_spike skip viewport img_top={d} img_bot={d} top={d} bot={d}", .{ img_top_y, img_bot_y, top_y, bot_y }); return; }
         if (img_left_x >= t.cols or img_right_x < 0) return;
 
         // Viewport-relative position. Offsets so extreme that the
