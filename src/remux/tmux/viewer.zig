@@ -3312,6 +3312,7 @@ pub const Viewer = struct {
         Pane.restoreCursor(t.screens.active, pane.cursor);
 
         pane.pending_remainder = null;
+        pane.passthrough = .{};
         switch (reply) {
             .captured => |content| if (content.len > 0) {
                 const encoded = try self.alloc.dupe(u8, content);
@@ -8251,4 +8252,34 @@ test "kitty placement on a pane has a pixel size" {
     const px = placement.pixelSize(image, t);
     try testing.expectEqual(100, px.width);
     try testing.expectEqual(10, px.height);
+}
+
+test "a recaptured pane does not swallow output after an unterminated passthrough" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    const pane = try testResizePane(&viewer, 1, 3, "");
+
+    // Live output leaves a tmux passthrough open.
+    testOutput(&viewer, 1, "\x1bPtmux;");
+
+    const AcceptPause = struct {
+        pub fn submitPaneRefresh(_: @This(), _: []const []const u8) !void {}
+    };
+    try viewer.refreshPane(1, AcceptPause{});
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "%1;20;3;4;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;zsh;/tmp");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "SNAP");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+
+    // A stale unwrapper would eat the ESC \\ that ends the title.
+    testOutput(&viewer, 1, "\x1b]2;t\x1b\\ok");
+    const contents = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("SNAPok", contents);
 }
