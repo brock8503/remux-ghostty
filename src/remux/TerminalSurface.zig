@@ -575,6 +575,91 @@ pub fn selectLink(
     };
 }
 
+/// A caller-owned RGBA8 copy of a kitty image's pixels.
+pub const ImageCopy = struct {
+    width: u32,
+    height: u32,
+    /// width * height * 4 bytes, allocated with the allocator passed to
+    /// imageAt.
+    rgba: []u8,
+};
+
+pub const ImageAtError = error{ InvalidInput, OutOfMemory };
+
+/// Copy the kitty image whose placement covers a presentation point,
+/// converted to RGBA8. The point uses the same space as selectLink and
+/// follows the scrolled viewport. Overlapping placements resolve to the
+/// highest z, then the most recently transmitted image. Virtual
+/// (unicode placeholder) placements and pending images never match.
+/// Returns null when nothing covers the point.
+pub fn imageAt(
+    self: *TerminalSurface,
+    alloc: std.mem.Allocator,
+    x: f64,
+    y: f64,
+) ImageAtError!?ImageCopy {
+    self.shared.mutex.lockUncancelable(global.io());
+    defer self.shared.mutex.unlock(global.io());
+
+    const pin = try self.selectionPinLocked(x, y) orelse return null;
+    const t = &self.shared.terminal;
+    const pages = &t.screens.active.pages;
+    const point_y: i64 = pages.pointFromPin(.screen, pin).?.screen.y;
+    const point_x: i64 = pin.x;
+    const storage = &t.screens.active.kitty_images;
+
+    var best: ?terminal.kitty.graphics.Image = null;
+    var best_z: i32 = 0;
+    var it = storage.placements.iterator();
+    while (it.next()) |kv| {
+        const p = kv.value_ptr;
+        const origin: struct { pin: *const terminal.Pin, h: i32 = 0, v: i32 = 0 } =
+            switch (p.location) {
+                .pin => |value| .{ .pin = value },
+                .virtual => continue,
+                .relative => |rel| origin: {
+                    const chain = storage.resolveChain(rel) orelse continue;
+                    switch (chain.root.location) {
+                        .pin => |value| break :origin .{
+                            .pin = value,
+                            .h = chain.horizontal_offset,
+                            .v = chain.vertical_offset,
+                        },
+                        .virtual, .relative => continue,
+                    }
+                },
+            };
+        if (origin.pin.garbage) continue;
+        const image = storage.imageById(kv.key_ptr.image_id) orelse continue;
+        if (image.data.isPending()) continue;
+
+        // The same geometry the renderer uses in prepKittyPlacement.
+        const grid = p.gridSize(image, t);
+        if (grid.cols == 0 or grid.rows == 0) continue;
+        const origin_y = pages.pointFromPin(.screen, origin.pin.*) orelse continue;
+        const top: i64 = @as(i64, origin_y.screen.y) + origin.v;
+        const left: i64 = @as(i64, origin.pin.x) + origin.h;
+        if (point_y < top or point_y >= top + grid.rows) continue;
+        if (point_x < left or point_x >= left + grid.cols) continue;
+
+        if (best) |current| {
+            if (p.z < best_z) continue;
+            if (p.z == best_z and image.generation <= current.generation) continue;
+        }
+        best = image;
+        best_z = p.z;
+    }
+
+    const image = best orelse return null;
+    const bytes = image.data.bytes() orelse return null;
+    const rgba = try terminal.kitty.graphics.pixel.rgbaFromFormat(
+        alloc,
+        image.format,
+        bytes,
+    );
+    return .{ .width = image.width, .height = image.height, .rgba = rgba };
+}
+
 /// Move one role-stable canonical endpoint to a presentation point. Crossing
 /// the other endpoint preserves the endpoint roles and selection direction.
 pub fn setSelectionEndpoint(
@@ -3860,4 +3945,155 @@ test "terminal surface viewport rows start at the row's first column after a ref
     const after = try surface.viewportRows();
     defer surface.freeSelectedText(after);
     try testing.expectEqualStrings("abcdefgh", after);
+}
+
+fn testPlaceImage(
+    shared: *Shared,
+    id: u32,
+    format: @FieldType(terminal.kitty.graphics.Image, "format"),
+    width: u32,
+    height: u32,
+    pixels: []const u8,
+    col: u16,
+    row: u32,
+    cols: u32,
+    rows: u32,
+    z: i32,
+) !void {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    shared.mutex.lockUncancelable(global.io());
+    defer shared.mutex.unlock(global.io());
+    const t = &shared.terminal;
+    const screen = t.screens.active;
+    const storage = &screen.kitty_images;
+    const data = try alloc.dupe(u8, pixels);
+    storage.addImage(io, alloc, screen, .{
+        .id = id,
+        .width = width,
+        .height = height,
+        .format = format,
+        .data = .{ .complete = data },
+    }) catch |err| {
+        alloc.free(data);
+        return err;
+    };
+    const pin = try screen.pages.trackPin(screen.pages.pin(.{
+        .active = .{ .x = col, .y = row },
+    }).?);
+    try storage.addPlacement(io, alloc, screen, id, 1, .{
+        .location = .{ .pin = pin },
+        .columns = cols,
+        .rows = rows,
+        .z = z,
+    });
+}
+
+fn testImageSurfaceShared() !*Shared {
+    const shared = try Shared.init(std.testing.io, std.testing.allocator, .{
+        .cols = 10,
+        .rows = 3,
+        .max_scrollback_bytes = 10_000,
+    });
+    shared.terminal.width_px = 100;
+    shared.terminal.height_px = 60;
+    return shared;
+}
+
+test "image_at returns the image under a point" {
+    const testing = std.testing;
+    const shared = try testImageSurfaceShared();
+    defer shared.release();
+    var surface = testSurface(testing.allocator, shared, null);
+
+    const red = [_]u8{ 255, 0, 0, 255 } ** 4;
+    // Columns 2..3, rows 1..2.
+    try testPlaceImage(shared, 7, .rgba, 2, 2, &red, 2, 1, 2, 2, 0);
+
+    const image = (try surface.imageAt(testing.allocator, 35, 45)).?;
+    defer testing.allocator.free(image.rgba);
+    try testing.expectEqual(@as(u32, 2), image.width);
+    try testing.expectEqual(@as(u32, 2), image.height);
+    try testing.expectEqualSlices(u8, &red, image.rgba);
+}
+
+test "image_at misses outside the placement" {
+    const testing = std.testing;
+    const shared = try testImageSurfaceShared();
+    defer shared.release();
+    var surface = testSurface(testing.allocator, shared, null);
+
+    try testing.expect(try surface.imageAt(testing.allocator, 5, 5) == null);
+    const px = [_]u8{ 1, 2, 3, 4 };
+    try testPlaceImage(shared, 7, .rgba, 1, 1, &px, 2, 1, 2, 2, 0);
+    try testing.expect(try surface.imageAt(testing.allocator, 15, 25) == null);
+    try testing.expect(try surface.imageAt(testing.allocator, 45, 25) == null);
+    try testing.expect(try surface.imageAt(testing.allocator, 25, 5) == null);
+    try testing.expectError(
+        error.InvalidInput,
+        surface.imageAt(testing.allocator, -1, 5),
+    );
+}
+
+test "image_at picks the topmost of overlapping placements" {
+    const testing = std.testing;
+    const shared = try testImageSurfaceShared();
+    defer shared.release();
+    var surface = testSurface(testing.allocator, shared, null);
+
+    const a = [_]u8{ 1, 1, 1, 255 };
+    const b = [_]u8{ 2, 2, 2, 255 };
+    const c = [_]u8{ 3, 3, 3, 255 };
+    try testPlaceImage(shared, 1, .rgba, 1, 1, &a, 0, 0, 3, 3, 5);
+    try testPlaceImage(shared, 2, .rgba, 1, 1, &b, 0, 0, 3, 3, -1);
+    var image = (try surface.imageAt(testing.allocator, 5, 5)).?;
+    try testing.expectEqualSlices(u8, &a, image.rgba);
+    testing.allocator.free(image.rgba);
+
+    // Equal z: the later transmitted image wins.
+    try testPlaceImage(shared, 3, .rgba, 1, 1, &c, 0, 0, 3, 3, 5);
+    image = (try surface.imageAt(testing.allocator, 5, 5)).?;
+    try testing.expectEqualSlices(u8, &c, image.rgba);
+    testing.allocator.free(image.rgba);
+}
+
+test "image_at follows viewport scroll" {
+    const testing = std.testing;
+    const shared = try testImageSurfaceShared();
+    defer shared.release();
+    var surface = testSurface(testing.allocator, shared, null);
+
+    testFeed(shared, "a\r\nb\r\nc\r\nd\r\ne");
+    const px = [_]u8{ 9, 9, 9, 255 };
+    // Active row 0, one row tall.
+    try testPlaceImage(shared, 4, .rgba, 1, 1, &px, 0, 0, 1, 1, 0);
+    var image = (try surface.imageAt(testing.allocator, 5, 5)).?;
+    testing.allocator.free(image.rgba);
+    try testing.expect(try surface.imageAt(testing.allocator, 5, 25) == null);
+
+    shared.mutex.lockUncancelable(global.io());
+    shared.terminal.scrollViewport(.{ .delta = -1 });
+    shared.mutex.unlock(global.io());
+
+    try testing.expect(try surface.imageAt(testing.allocator, 5, 5) == null);
+    image = (try surface.imageAt(testing.allocator, 5, 25)).?;
+    try testing.expectEqualSlices(u8, &px, image.rgba);
+    testing.allocator.free(image.rgba);
+}
+
+test "image_at converts rgb to rgba" {
+    const testing = std.testing;
+    const shared = try testImageSurfaceShared();
+    defer shared.release();
+    var surface = testSurface(testing.allocator, shared, null);
+
+    const rgb = [_]u8{ 10, 20, 30, 40, 50, 60 };
+    try testPlaceImage(shared, 5, .rgb, 2, 1, &rgb, 0, 0, 2, 1, 0);
+    const image = (try surface.imageAt(testing.allocator, 15, 5)).?;
+    defer testing.allocator.free(image.rgba);
+    try testing.expectEqualSlices(
+        u8,
+        &.{ 10, 20, 30, 255, 40, 50, 60, 255 },
+        image.rgba,
+    );
 }

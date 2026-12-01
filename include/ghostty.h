@@ -2016,6 +2016,32 @@ ghostty_terminal_surface_select_link(
     bool*,
     ghostty_text_s*);
 
+// A caller-owned RGBA8 copy of a kitty graphics image. rgba holds
+// width*height*4 bytes; release it with ghostty_terminal_image_free.
+typedef struct {
+  uint32_t width;
+  uint32_t height;
+  uint8_t* rgba;
+  size_t rgba_len;
+} ghostty_terminal_image_s;
+
+// Copies the kitty image whose placement covers the point, in the same
+// coordinate space as ghostty_terminal_surface_select_link and following the
+// scrolled viewport. Overlapping placements resolve to the highest z, then
+// the most recently transmitted image. Unicode placeholder placements never
+// match. A miss returns OK with matched=false and a zeroed image. With valid
+// output pointers, outputs are initialized on every return.
+GHOSTTY_API ghostty_terminal_surface_result_e ghostty_terminal_surface_image_at(
+    ghostty_terminal_surface_t,
+    double x,
+    double y,
+    bool* out_matched,
+    ghostty_terminal_image_s* out_image);
+
+// Frees the pixels of an image from ghostty_terminal_surface_image_at and
+// zeroes it. NULL and zeroed images are ignored.
+GHOSTTY_API void ghostty_terminal_image_free(ghostty_terminal_image_s*);
+
 // Moves exactly one canonical endpoint. Crossing the other endpoint creates a
 // backwards selection without changing endpoint roles. With no active
 // selection this is invalid and writes an inactive snapshot.

@@ -152,6 +152,24 @@ fn emptyText() Text {
     };
 }
 
+pub const Image = extern struct {
+    width: u32,
+    height: u32,
+    rgba: ?[*]u8,
+    rgba_len: usize,
+};
+
+const empty_image: Image = .{
+    .width = 0,
+    .height = 0,
+    .rgba = null,
+    .rgba_len = 0,
+};
+
+/// Image pixels cross the C boundary without a surface, so they use the C
+/// allocator that ghostty_terminal_image_free releases them with.
+const image_alloc = std.heap.c_allocator;
+
 fn configNew() Config {
     return .{};
 }
@@ -693,6 +711,38 @@ pub const CAPI = if (apprt.runtime == apprt.embedded) struct {
         return .ok;
     }
 
+    export fn ghostty_terminal_surface_image_at(
+        surface: ?*Surface,
+        x: f64,
+        y: f64,
+        out_matched_ptr: ?*bool,
+        out_image_ptr: ?*Image,
+    ) Result {
+        if (out_matched_ptr) |out| out.* = false;
+        if (out_image_ptr) |out| out.* = empty_image;
+        const value = surface orelse return .invalid_input;
+        const out_matched = out_matched_ptr orelse return .invalid_input;
+        const out_image = out_image_ptr orelse return .invalid_input;
+
+        const found = value.core.imageAt(image_alloc, x, y) catch |err|
+            return operationError("image at", err);
+        const image = found orelse return .ok;
+        out_image.* = .{
+            .width = image.width,
+            .height = image.height,
+            .rgba = image.rgba.ptr,
+            .rgba_len = image.rgba.len,
+        };
+        out_matched.* = true;
+        return .ok;
+    }
+
+    export fn ghostty_terminal_image_free(image_ptr: ?*Image) void {
+        const image = image_ptr orelse return;
+        if (image.rgba) |ptr| image_alloc.free(ptr[0..image.rgba_len]);
+        image.* = empty_image;
+    }
+
     export fn ghostty_terminal_surface_set_selection_endpoint(
         surface: ?*Surface,
         endpoint_raw: c_int,
@@ -987,6 +1037,9 @@ test "terminal surface C ABI matches ghostty header" {
     try testing.expectEqual(@alignOf(Platform), @alignOf(c.ghostty_platform_u));
     try expectStructLayout(Config, c.ghostty_terminal_surface_config_s);
     try expectStructLayout(SurfaceSize, c.ghostty_surface_size_s);
+    try expectStructLayout(Image, c.ghostty_terminal_image_s);
+    try testing.expect(@hasDecl(c, "ghostty_terminal_surface_image_at"));
+    try testing.expect(@hasDecl(c, "ghostty_terminal_image_free"));
     try expectStructLayout(Scrollbar, c.ghostty_terminal_surface_scrollbar_s);
     try expectStructLayout(
         InteractionState,
@@ -1541,4 +1594,36 @@ test "terminal surface C key conversion matches upstream's" {
     try testing.expectEqualStrings("", fallback.utf8);
     try testing.expectEqual(@as(u21, 0), fallback.unshifted_codepoint);
     try testing.expect(!fallback.composing);
+}
+
+test "terminal surface image_at C ABI rejects null input and frees safely" {
+    if (comptime apprt.runtime != apprt.embedded) return error.SkipZigTest;
+    const testing = std.testing;
+    var matched = true;
+    var image: Image = .{ .width = 9, .height = 9, .rgba = null, .rgba_len = 9 };
+    try testing.expectEqual(
+        Result.invalid_input,
+        CAPI.ghostty_terminal_surface_image_at(null, 0, 0, &matched, &image),
+    );
+    try testing.expect(!matched);
+    try testing.expectEqualDeep(empty_image, image);
+
+    const fake_surface: *CAPI.Surface = @ptrFromInt(@alignOf(CAPI.Surface));
+    try testing.expectEqual(
+        Result.invalid_input,
+        CAPI.ghostty_terminal_surface_image_at(fake_surface, 0, 0, null, &image),
+    );
+    matched = true;
+    try testing.expectEqual(
+        Result.invalid_input,
+        CAPI.ghostty_terminal_surface_image_at(fake_surface, 0, 0, &matched, null),
+    );
+    try testing.expect(!matched);
+
+    CAPI.ghostty_terminal_image_free(null);
+    CAPI.ghostty_terminal_image_free(&image);
+    const rgba = try image_alloc.alloc(u8, 4);
+    image = .{ .width = 1, .height = 1, .rgba = rgba.ptr, .rgba_len = rgba.len };
+    CAPI.ghostty_terminal_image_free(&image);
+    try testing.expectEqualDeep(empty_image, image);
 }
