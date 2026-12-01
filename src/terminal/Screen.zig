@@ -30,6 +30,11 @@ const Row = pagepkg.Row;
 const Cell = pagepkg.Cell;
 const Pin = PageList.Pin;
 
+/// Default Kitty image storage limit for the lib artifact. Embedders are
+/// conservative with memory, but one phone screenshot is ~12.6 MB of RGBA,
+/// so the old 10 MB cap refused a single image. 64 MB holds several.
+pub const lib_kitty_image_storage_limit: usize = 64 * 1000 * 1000;
+
 pub const CursorStyle = @import("cursor.zig").Style;
 
 const log = std.log.scoped(.screen);
@@ -274,7 +279,7 @@ pub const Options = struct {
     /// screen. Kitty image storage is per-screen.
     kitty_image_storage_limit: usize = switch (build_options.artifact) {
         .ghostty => 320 * 1000 * 1000, // 320MB
-        .lib => 10 * 1000 * 1000, // 10MB
+        .lib => lib_kitty_image_storage_limit,
     },
 
     /// The limits for what medium types are allowed for Kitty image loading.
@@ -12769,4 +12774,70 @@ test "Screen: selectLine does not join lines across a recycled row" {
         defer alloc.free(contents);
         try testing.expectEqualStrings("world", contents);
     }
+}
+
+test "lib image limit holds a phone screenshot" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+
+    // The test build is not the lib artifact, so its default limit is the
+    // app's. Assert the lib default constant instead, and that a screen
+    // built with it stores a 1170x2532 RGBA screenshot (~11.9 MB).
+    const testing = std.testing;
+    try testing.expectEqual(@as(usize, 64_000_000), lib_kitty_image_storage_limit);
+
+    var s = try Screen.init(testing.io, testing.allocator, .{
+        .cols = 10,
+        .rows = 10,
+        .max_scrollback_lines = 0,
+        .kitty_image_storage_limit = lib_kitty_image_storage_limit,
+    });
+    defer s.deinit();
+    try testing.expectEqual(lib_kitty_image_storage_limit, s.kitty_images.total_limit);
+
+    const data = try testing.allocator.alloc(u8, 1170 * 2532 * 4);
+    @memset(data, 0);
+    try s.kitty_images.addImage(testing.io, testing.allocator, &s, .{
+        .id = 1,
+        .width = 1170,
+        .height = 2532,
+        .format = .rgba,
+        .data = .{ .complete = data },
+    });
+    try testing.expectEqual(@as(usize, 1), s.kitty_images.images.count());
+}
+
+test "oversized image is refused and older images are evicted" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+
+    const testing = std.testing;
+    var s = try Screen.init(testing.io, testing.allocator, .{
+        .cols = 10,
+        .rows = 10,
+        .max_scrollback_lines = 0,
+    });
+    defer s.deinit();
+    const images = &s.kitty_images;
+    images.setLimit(testing.io, testing.allocator, &s, 192);
+
+    const alloc = testing.allocator;
+    try images.addImage(testing.io, alloc, &s, .{ .id = 1, .data = .{ .complete = try alloc.dupe(u8, "*" ** 64) } });
+    try images.addImage(testing.io, alloc, &s, .{ .id = 2, .data = .{ .complete = try alloc.dupe(u8, "*" ** 64) } });
+
+    // Fits the limit but not the free space: an older image is evicted.
+    try images.addImage(testing.io, alloc, &s, .{ .id = 3, .data = .{ .complete = try alloc.dupe(u8, "*" ** 128) } });
+    try testing.expect(images.images.contains(3));
+    try testing.expect(images.total_bytes <= 192);
+    try testing.expect(images.images.count() < 3);
+    const before = images.images.count();
+
+    // Over the limit outright: refused, and nothing else is disturbed.
+    const big = try alloc.dupe(u8, "*" ** 300);
+    try testing.expectError(error.OutOfMemory, images.addImage(testing.io, alloc, &s, .{
+        .id = 4,
+        .data = .{ .complete = big },
+    }));
+    alloc.free(big);
+    try testing.expectEqual(before, images.images.count());
+    try testing.expect(!images.images.contains(4));
+    try testing.expect(images.images.contains(3));
 }

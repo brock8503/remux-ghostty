@@ -322,7 +322,7 @@ pub const Options = struct {
         // libghostty we start with a much lower limit since this is an
         // embedded library and we want to be more conservative with memory
         // usage by default.
-        .lib => 10 * 1000 * 1000, // 10MB
+        .lib => Screen.lib_kitty_image_storage_limit, // 64MB
     },
 
     /// The limits for what medium types are allowed for Kitty image loading.
