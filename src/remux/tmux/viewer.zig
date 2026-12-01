@@ -13,6 +13,7 @@ const Style = @import("../../terminal/style.zig").Style;
 const SharedTerminal = @import("../Shared.zig");
 const Terminal = @import("../../terminal/Terminal.zig");
 const TerminalStream = @import("../../terminal/stream_terminal.zig").Stream;
+const passthrough = @import("passthrough.zig");
 const mouse = @import("../../terminal/mouse.zig");
 const RGB = @import("../../terminal/color.zig").RGB;
 const Layout = @import("../../terminal/tmux/layout.zig").Layout;
@@ -542,6 +543,7 @@ pub const Viewer = struct {
         cursor: ?CursorPosition = null,
         saved_primary_cursor: ?CursorPosition = null,
         utf8_carry: Utf8Carry = .{},
+        passthrough: passthrough.Unwrapper = .{},
 
         /// The rest of an escape sequence whose pending capture was too
         /// large to keep. The program's output is read past it before the
@@ -713,7 +715,7 @@ pub const Viewer = struct {
         /// a dropped pending sequence. The caller holds the pane's terminal
         /// lock.
         fn nextOutput(self: *Pane, data: []const u8) void {
-            const remainder = if (self.pending_remainder) |*r| r else return self.stream.nextSlice(data);
+            const remainder = if (self.pending_remainder) |*r| r else return self.parse(data);
             const rest = for (data, 0..) |c, i| switch (remainder.next(c)) {
                 .skip => {},
                 .execute => self.stream.nextSlice(data[i..][0..1]),
@@ -721,7 +723,16 @@ pub const Viewer = struct {
                 .escape => break data[i..],
             } else return;
             self.pending_remainder = null;
-            self.stream.nextSlice(rest);
+            self.parse(rest);
+        }
+
+        /// Parse the program's output with tmux passthrough unwrapped.
+        fn parse(self: *Pane, data: []const u8) void {
+            self.passthrough.feed(data, self, emitParsed);
+        }
+
+        fn emitParsed(self: *Pane, bytes: []const u8) void {
+            self.stream.nextSlice(bytes);
         }
 
         /// Check the guesses against the pane's terminal after output and
@@ -8142,4 +8153,58 @@ test "viewer prediction keys" {
     try testing.expectEqual(predict.Key.other, predictionKey("ab").?);
     try testing.expectEqual(predict.Key.other, predictionKey("\x1b[200~a\x1b[201~").?);
     try testing.expect(predictionKey("") == null);
+}
+
+test "spike: live output stores a kitty image" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    pane.phase = .live;
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+    var data = "\x1b_Ga=T,t=d,f=24,i=1,s=1,v=2,c=10,r=1;////////\x1b\\".*;
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &data } } });
+    const images = &pane.terminal_owner.terminal.screens.active.kitty_images;
+    try testing.expectEqual(@as(usize, 1), images.images.count());
+    try testing.expect(images.placements.count() >= 1);
+}
+
+test "spike: live output stores the real rgba payload" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{ .cols = 60, .rows = 30 });
+    pane.phase = .live;
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+    const payload = @embedFile("spike_rgba.bin");
+    var buf: [payload.len]u8 = payload.*;
+    var i: usize = 0;
+    while (i < buf.len) : (i += 1000) {
+        const end = @min(buf.len, i + 1000);
+        _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = buf[i..end] } } });
+    }
+    const t = &pane.terminal_owner.terminal;
+    std.debug.print("images={d} placements={d} cursor_y={d}\n", .{ t.screens.active.kitty_images.images.count(), t.screens.active.kitty_images.placements.count(), t.screens.active.cursor.y });
+    try testing.expectEqual(@as(usize, 1), t.screens.active.kitty_images.images.count());
+}
+
+test "spike: live output unwraps a passthrough kitty image" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    pane.phase = .live;
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+    var data = "\x1bPtmux;\x1b\x1b_Ga=T,t=d,f=24,i=1,s=1,v=2,c=10,r=1;////////\x1b\x1b\\\x1b\\".*;
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &data } } });
+    try testing.expectEqual(@as(usize, 1), pane.terminal_owner.terminal.screens.active.kitty_images.images.count());
 }

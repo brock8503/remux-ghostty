@@ -323,6 +323,8 @@ pub const State = struct {
             top.down(render_rows - 1).?;
         const top_y = t.screens.active.pages.pointFromPin(.screen, top).?.screen.y;
         const bot_y = t.screens.active.pages.pointFromPin(.screen, bot).?.screen.y;
+        log.warn("kitty_spike update images={d} placements={d} top_y={d} bot_y={d} cell={d}x{d} term_px={d}x{d}", .{ storage.images.count(), storage.placements.count(), top_y, bot_y, cell_size.width, cell_size.height, t.width_px, t.height_px });
+        defer log.warn("kitty_spike built render placements={d}", .{self.kitty_placements.items.len});
 
         // Relative placements whose parent chain roots at a virtual
         // placement can only be positioned once the placeholder cells
