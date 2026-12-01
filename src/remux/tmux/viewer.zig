@@ -13,6 +13,7 @@ const Style = @import("../../terminal/style.zig").Style;
 const SharedTerminal = @import("../Shared.zig");
 const Terminal = @import("../../terminal/Terminal.zig");
 const TerminalStream = @import("../../terminal/stream_terminal.zig").Stream;
+const passthrough = @import("passthrough.zig");
 const mouse = @import("../../terminal/mouse.zig");
 const RGB = @import("../../terminal/color.zig").RGB;
 const Layout = @import("../../terminal/tmux/layout.zig").Layout;
@@ -542,6 +543,7 @@ pub const Viewer = struct {
         cursor: ?CursorPosition = null,
         saved_primary_cursor: ?CursorPosition = null,
         utf8_carry: Utf8Carry = .{},
+        passthrough: passthrough.Unwrapper = .{},
 
         /// The rest of an escape sequence whose pending capture was too
         /// large to keep. The program's output is read past it before the
@@ -713,7 +715,7 @@ pub const Viewer = struct {
         /// a dropped pending sequence. The caller holds the pane's terminal
         /// lock.
         fn nextOutput(self: *Pane, data: []const u8) void {
-            const remainder = if (self.pending_remainder) |*r| r else return self.stream.nextSlice(data);
+            const remainder = if (self.pending_remainder) |*r| r else return self.parse(data);
             const rest = for (data, 0..) |c, i| switch (remainder.next(c)) {
                 .skip => {},
                 .execute => self.stream.nextSlice(data[i..][0..1]),
@@ -721,7 +723,16 @@ pub const Viewer = struct {
                 .escape => break data[i..],
             } else return;
             self.pending_remainder = null;
-            self.stream.nextSlice(rest);
+            self.parse(rest);
+        }
+
+        /// Parse the program's output with tmux passthrough unwrapped.
+        fn parse(self: *Pane, data: []const u8) void {
+            self.passthrough.feed(data, self, emitParsed);
+        }
+
+        fn emitParsed(self: *Pane, bytes: []const u8) void {
+            self.stream.nextSlice(bytes);
         }
 
         /// Check the guesses against the pane's terminal after output and
@@ -8142,4 +8153,44 @@ test "viewer prediction keys" {
     try testing.expectEqual(predict.Key.other, predictionKey("ab").?);
     try testing.expectEqual(predict.Key.other, predictionKey("\x1b[200~a\x1b[201~").?);
     try testing.expect(predictionKey("") == null);
+}
+
+test "live output unwraps a passthrough kitty image" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    pane.phase = .live;
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+    const wire = "\x1bPtmux;\x1b\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\x1b\\\x1b\\";
+    for (0..wire.len) |i| {
+        var byte = [1]u8{wire[i]};
+        _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &byte } } });
+    }
+    const images = &pane.terminal_owner.terminal.screens.active.kitty_images;
+    try testing.expectEqual(@as(usize, 1), images.images.count());
+    var it = images.images.valueIterator();
+    const image = it.next().?;
+    try testing.expectEqual(@as(u32, 1), image.width);
+    try testing.expectEqual(@as(u32, 1), image.height);
+}
+
+test "live output prints passthrough text as if written directly" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{ .cols = 10, .rows = 3 });
+    pane.phase = .live;
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+    var data = "a\x1bPtmux;hi\x1b\\b".*;
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &data } } });
+    const text = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.startsWith(u8, text, "ahib"));
 }
