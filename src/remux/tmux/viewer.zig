@@ -8186,6 +8186,26 @@ test "live output unwraps a passthrough kitty image" {
     try testing.expectEqual(@as(u32, 1), image.height);
 }
 
+test "live output stores a png kitty image" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    pane.phase = .live;
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+    // A 2x2 RGBA PNG, base64 encoded, sent as a plain (unwrapped) APC.
+    testOutput(&viewer, 1, "\x1b_Ga=T,f=100;iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEElEQVR4nGP4z8DwHwohFABFzAf5Zsv/OQAAAABJRU5ErkJggg==\x1b\\");
+    const images = &pane.terminal_owner.terminal.screens.active.kitty_images;
+    try testing.expectEqual(@as(usize, 1), images.images.count());
+    var it = images.images.valueIterator();
+    const image = it.next().?;
+    try testing.expectEqual(@as(u32, 2), image.width);
+    try testing.expectEqual(@as(u32, 2), image.height);
+}
+
 test "live output prints passthrough text as if written directly" {
     var viewer = try Viewer.init(testing.io, testing.allocator, .{});
     defer viewer.deinit();
