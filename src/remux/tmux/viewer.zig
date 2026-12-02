@@ -615,6 +615,10 @@ pub const Viewer = struct {
         /// See `PaneChange.render_hold_generation`.
         render_hold_generation: u64 = 0,
 
+        /// Kitty graphics replies the pane's terminal produced, waiting to
+        /// be sent back to the pane as input. See `takeReplies`.
+        replies: std.ArrayList(u8) = .empty,
+
         /// Guesses at the echo of keys typed into the pane, checked against
         /// its live output. What it shows is published to the terminal
         /// owner's `prediction` for the renderer, under the terminal lock.
@@ -708,7 +712,28 @@ pub const Viewer = struct {
         fn terminalStream(terminal: *Terminal) TerminalStream {
             var stream = terminal.vtStream();
             stream.handler.effects.render_hold = &renderHold;
+            stream.handler.effects.write_pty = &writePty;
             return stream;
+        }
+
+        /// The most reply bytes a pane keeps before they are sent.
+        const max_replies = 64 * 1024;
+
+        /// Keep the terminal's kitty graphics replies (APC `ESC _ G`) for
+        /// the pane's program, which queries support and waits for them.
+        /// Other replies are dropped: tmux answers DA, DSR and size queries
+        /// itself, and a second answer would corrupt the program's input.
+        fn writePty(handler: *TerminalStream.Handler, data: []const u8) void {
+            if (!std.mem.startsWith(u8, data, "\x1b_G")) return;
+            const stream: *TerminalStream = @fieldParentPtr("handler", handler);
+            const pane: *Pane = @fieldParentPtr("stream", stream);
+            if (pane.replies.items.len + data.len > max_replies) {
+                log.warn("dropping kitty graphics reply, too many pending", .{});
+                return;
+            }
+            pane.replies.appendSlice(handler.terminal.gpa(), data) catch {
+                log.warn("dropping kitty graphics reply, out of memory", .{});
+            };
         }
 
         fn renderHold(handler: *TerminalStream.Handler, held: bool) void {
@@ -799,6 +824,14 @@ pub const Viewer = struct {
             owner.terminal.modes.set(.synchronized_output, false);
         }
 
+        /// Hand the pending replies to `sink` and forget them. They go to
+        /// the pane as input, the way a terminal answers its program.
+        pub fn takeReplies(self: *Pane, sink: anytype) !void {
+            if (self.replies.items.len == 0) return;
+            defer self.replies.clearRetainingCapacity();
+            try sink.paneReplies(self.replies.items);
+        }
+
         /// Retain the pane's canonical terminal for use beyond this Pane's
         /// lifetime. The caller must release the returned owner.
         pub fn retainTerminal(self: *const Pane) *SharedTerminal {
@@ -810,6 +843,7 @@ pub const Viewer = struct {
             if (self.current_path.len > 0) alloc.free(self.current_path);
             self.replay.deinit(alloc);
             self.snapshot.deinit(alloc);
+            self.replies.deinit(self.terminal_owner.terminal.gpa());
             self.stream.deinit();
             self.predictor.deinit();
             self.terminal_owner.release();
@@ -8184,6 +8218,23 @@ test "live output unwraps a passthrough kitty image" {
     const image = it.next().?;
     try testing.expectEqual(@as(u32, 1), image.width);
     try testing.expectEqual(@as(u32, 1), image.height);
+}
+
+test "live output keeps kitty graphics replies for the pane" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    pane.phase = .live;
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+    // A device status report is answered by tmux itself, so only the
+    // graphics reply is kept.
+    var data = "\x1b[6n\x1b_Gi=31,a=q,s=1,v=1,f=24;AAAA\x1b\\".*;
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &data } } });
+    try testing.expectEqualStrings("\x1b_Gi=31;OK\x1b\\", pane.replies.items);
 }
 
 test "live output stores a png kitty image" {

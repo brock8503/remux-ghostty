@@ -767,7 +767,29 @@ pub const ControlClient = struct {
                         .pane_changed = change,
                     }),
                 };
+                try self.sendPaneReplies();
             }
+
+            /// Send the panes' kitty graphics replies back to them as input.
+            fn sendPaneReplies(self: *Self) Error!void {
+                var it = self.client.viewer.panes.iterator();
+                while (it.next()) |entry| {
+                    const sink: ReplySink = .{
+                        .client = self.client,
+                        .pane_id = entry.key_ptr.*,
+                    };
+                    try entry.value_ptr.*.takeReplies(sink);
+                }
+            }
+
+            const ReplySink = struct {
+                client: *ControlClient,
+                pane_id: usize,
+
+                pub fn paneReplies(sink: ReplySink, bytes: []const u8) Error!void {
+                    _ = try sink.client.enqueuePaneInput(.best_effort, sink.pane_id, bytes);
+                }
+            };
 
             fn emitHost(self: *Self, action: Action) void {
                 if (action == .exit) self.client.state = .closed;
@@ -2307,6 +2329,52 @@ test "control client serializes exact binary pane input" {
         "send-keys -H -t %0 41 00 1b 7f 80 ff\n",
         client.outboundBytes(),
     );
+}
+
+test "control client sends kitty graphics replies back to the pane" {
+    const testing = std.testing;
+
+    var client = try ControlClient.init(testing.io, testing.allocator, .{});
+    defer client.deinit();
+    var actions: TestActions = .{};
+    defer actions.deinit();
+    try openPaneTestClient(&client, &actions);
+    try client.consumeOutbound(client.outboundBytes().len);
+
+    try client.feed(
+        "%output %0 \\033_Gi=31,a=q,s=1,v=1,f=24;AAAA\\033\\134\n",
+        &actions,
+    );
+    try testing.expectEqualStrings(
+        "send-keys -H -t %0 1b 5f 47 69 3d 33 31 3b 4f 4b 1b 5c\n",
+        client.outboundBytes(),
+    );
+}
+
+test "kitty reply is outbound after the feed that carries the query" {
+    const testing = std.testing;
+
+    var client = try ControlClient.init(testing.io, testing.allocator, .{});
+    defer client.deinit();
+    var actions: TestActions = .{};
+    defer actions.deinit();
+    try openPaneTestClient(&client, &actions);
+    try client.consumeOutbound(client.outboundBytes().len);
+
+    // The exact payload tmux 3.x sends a control client for kquery.py:
+    // the query stays inside its tmux passthrough wrapper. With pause-after
+    // on, tmux sends it as extended output.
+    const query = "\\033Ptmux;\\033\\033_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA" ++
+        "\\033\\033\\134\\033\\134\n";
+    for ([_][]const u8{ "%output %0 ", "%extended-output %0 0 : " }) |head| {
+        var line: [256]u8 = undefined;
+        try client.feed(try std.fmt.bufPrint(&line, "{s}{s}", .{ head, query }), &actions);
+        try testing.expectEqualStrings(
+            "send-keys -H -t %0 1b 5f 47 69 3d 33 31 3b 4f 4b 1b 5c\n",
+            client.outboundBytes(),
+        );
+        try client.consumeOutbound(client.outboundBytes().len);
+    }
 }
 
 test "control client correlates tracked pane input completion" {
