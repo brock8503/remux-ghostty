@@ -589,8 +589,9 @@ pub const ImageAtError = error{ InvalidInput, OutOfMemory };
 /// Copy the kitty image whose placement covers a presentation point,
 /// converted to RGBA8. The point uses the same space as selectLink and
 /// follows the scrolled viewport. Overlapping placements resolve to the
-/// highest z, then the most recently transmitted image. Virtual
-/// (unicode placeholder) placements and pending images never match.
+/// highest z, then the most recently transmitted image. When no
+/// placement covers the point, a unicode placeholder cell there resolves
+/// to the image it draws. Pending images never match.
 /// Returns null when nothing covers the point.
 pub fn imageAt(
     self: *TerminalSurface,
@@ -650,7 +651,7 @@ pub fn imageAt(
         best_z = p.z;
     }
 
-    const image = best orelse return null;
+    const image = best orelse placeholderImageAt(t, pin) orelse return null;
     const bytes = image.data.bytes() orelse return null;
     const rgba = try terminal.kitty.graphics.pixel.rgbaFromFormat(
         alloc,
@@ -658,6 +659,32 @@ pub fn imageAt(
         bytes,
     );
     return .{ .width = image.width, .height = image.height, .rgba = rgba };
+}
+
+/// The image drawn by the unicode placeholder run covering pin, using the
+/// same placeholder decoding as the renderer. Requires the virtual
+/// placement the run refers to, as drawing does. Caller holds the lock.
+fn placeholderImageAt(
+    t: *const terminal.Terminal,
+    pin: terminal.Pin,
+) ?terminal.kitty.graphics.Image {
+    const kitty_unicode = terminal.kitty.graphics.unicode;
+    if (!pin.rowAndCell().row.kitty_virtual_placeholder) return null;
+    if (pin.rowAndCell().cell.codepoint() != kitty_unicode.placeholder) return null;
+
+    const storage = &t.screens.active.kitty_images;
+    var row_start = pin;
+    row_start.x = 0;
+    var it = kitty_unicode.placementIterator(row_start, row_start);
+    while (it.next()) |vp| {
+        if (pin.x < vp.pin.x or pin.x >= vp.pin.x + vp.width) continue;
+        _ = storage.placeholderTarget(vp.image_id, vp.placement_id) orelse
+            return null;
+        const image = storage.imageById(vp.image_id) orelse return null;
+        if (image.data.isPending()) return null;
+        return image;
+    }
+    return null;
 }
 
 /// Move one role-stable canonical endpoint to a presentation point. Crossing
@@ -4000,6 +4027,33 @@ fn testImageSurfaceShared() !*Shared {
     return shared;
 }
 
+/// Add a 2x2 RGBA image with a 2x1 virtual placement, the target of
+/// unicode placeholder cells.
+fn testAddVirtualImage(shared: *Shared, id: u32, pixels: []const u8) !void {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    shared.mutex.lockUncancelable(global.io());
+    defer shared.mutex.unlock(global.io());
+    const screen = shared.terminal.screens.active;
+    const storage = &screen.kitty_images;
+    const data = try alloc.dupe(u8, pixels);
+    storage.addImage(io, alloc, screen, .{
+        .id = id,
+        .width = 2,
+        .height = 2,
+        .format = .rgba,
+        .data = .{ .complete = data },
+    }) catch |err| {
+        alloc.free(data);
+        return err;
+    };
+    try storage.addPlacement(io, alloc, screen, id, 1, .{
+        .location = .{ .virtual = {} },
+        .columns = 2,
+        .rows = 1,
+    });
+}
+
 test "image_at returns the image under a point" {
     const testing = std.testing;
     const shared = try testImageSurfaceShared();
@@ -4015,6 +4069,27 @@ test "image_at returns the image under a point" {
     try testing.expectEqual(@as(u32, 2), image.width);
     try testing.expectEqual(@as(u32, 2), image.height);
     try testing.expectEqualSlices(u8, &red, image.rgba);
+}
+
+test "image_at returns the image under a unicode placeholder" {
+    const testing = std.testing;
+    const shared = try testImageSurfaceShared();
+    defer shared.release();
+    var surface = testSurface(testing.allocator, shared, null);
+
+    const red = [_]u8{ 255, 0, 0, 255 } ** 4;
+    try testAddVirtualImage(shared, 9, &red);
+    // Two placeholder cells at columns 2..3 of row 0, image id 9 in the
+    // foreground colour, as chafa writes them inside tmux.
+    testFeed(shared, "\x1b[1;3H\x1b[38;5;9m\u{10EEEE}\u{10EEEE}\x1b[39m");
+
+    const image = (try surface.imageAt(testing.allocator, 35, 5)).?;
+    defer testing.allocator.free(image.rgba);
+    try testing.expectEqual(@as(u32, 2), image.width);
+    try testing.expectEqualSlices(u8, &red, image.rgba);
+
+    // The plain cell right after the placeholders is not part of it.
+    try testing.expect(try surface.imageAt(testing.allocator, 45, 5) == null);
 }
 
 test "image_at misses outside the placement" {
