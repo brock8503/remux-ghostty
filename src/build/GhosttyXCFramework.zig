@@ -5,6 +5,7 @@ const Config = @import("Config.zig");
 const SharedDeps = @import("SharedDeps.zig");
 const GhosttyLib = @import("GhosttyLib.zig");
 const XCFrameworkStep = @import("XCFrameworkStep.zig");
+const LipoStep = @import("LipoStep.zig");
 const Target = @import("xcframework.zig").Target;
 
 xcframework: *XCFrameworkStep,
@@ -55,6 +56,25 @@ pub fn init(
         }),
     ));
 
+    // iOS Simulator on Intel Macs, which run the simulator as x86_64, so the
+    // xcframework's simulator slice can be built and tested on them too.
+    const ios_sim_x86_64 = try GhosttyLib.initStatic(b, &try iosDeps(
+        b,
+        deps,
+        b.resolveTargetQuery(.{
+            .cpu_arch = .x86_64,
+            .os_tag = .ios,
+            .os_version_min = Config.osVersionMin(.ios),
+            .abi = .simulator,
+        }),
+    ));
+    const ios_sim_universal = LipoStep.create(b, .{
+        .name = "ghostty-ios-simulator",
+        .out_name = "libghostty-internal.a",
+        .input_a = ios_sim.output,
+        .input_b = ios_sim_x86_64.output,
+    });
+
     // Generate a headers directory with only ghostty.h and the module
     // map. We can't use include/ directly because it also contains the
     // libghostty-vt headers under include/ghostty/, which would trigger
@@ -83,9 +103,11 @@ pub fn init(
                     .dsym = ios.dsym,
                 },
                 .{
-                    .library = ios_sim.output,
+                    // arm64 and x86_64; dsymutil can't run on a universal
+                    // binary, as with macOS.
+                    .library = ios_sim_universal.output,
                     .headers = headers,
-                    .dsym = ios_sim.dsym,
+                    .dsym = null,
                 },
             },
 
