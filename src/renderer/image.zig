@@ -278,6 +278,21 @@ pub const State = struct {
         cell_size: CellSize,
         render_rows: terminal.size.CellCountInt,
     ) void {
+        self.kittyUpdateOverscan(alloc, t, cell_size, render_rows, 0);
+    }
+
+    /// As `kittyUpdate`, with `top_rows` host rows drawn above the viewport
+    /// (the renderer's `top_overscan_rows`). `render_rows` counts them, and
+    /// placement rows are cell rows: the viewport's top row is `top_rows`.
+    /// Placements in the history shown in those rows are drawn too.
+    pub fn kittyUpdateOverscan(
+        self: *State,
+        alloc: Allocator,
+        t: *const terminal.Terminal,
+        cell_size: CellSize,
+        render_rows: terminal.size.CellCountInt,
+        top_rows: terminal.size.CellCountInt,
+    ) void {
         const storage = &t.screens.active.kitty_images;
         defer storage.dirty = false;
         self.kitty_render_rows = render_rows;
@@ -314,13 +329,28 @@ pub const State = struct {
 
         // The top-left and bottom-right corners of our viewport in screen
         // points. This lets us determine offsets and containment of placements.
-        const top = t.screens.active.pages.getTopLeft(.viewport);
-        assert(render_rows >= t.screens.active.pages.rows);
-        assert(render_rows <= t.screens.active.pages.rows +| 1);
-        const bot = if (render_rows == t.screens.active.pages.rows)
-            t.screens.active.pages.getBottomRight(.viewport).?
+        // With top overscan, `top` is the first history row drawn above the
+        // viewport, at cell row `y_shift`.
+        const pages = &t.screens.active.pages;
+        const viewport_top = pages.getTopLeft(.viewport);
+        assert(render_rows >= top_rows);
+        const viewport_rows = render_rows - top_rows;
+        assert(viewport_rows >= pages.rows);
+        const above: struct { pin: terminal.Pin, rows: usize } = if (top_rows == 0)
+            .{ .pin = viewport_top, .rows = 0 }
+        else switch (viewport_top.upOverflow(top_rows)) {
+            .offset => |p| .{ .pin = p, .rows = top_rows },
+            .overflow => |o| .{ .pin = o.end, .rows = top_rows - o.remaining },
+        };
+        const top = above.pin;
+        const y_shift: i32 = @intCast(top_rows - above.rows);
+        // Rows below the viewport (fractional scrolling, bottom overscan)
+        // are only drawn where they exist.
+        const bot = if (viewport_rows == pages.rows)
+            pages.getBottomRight(.viewport).?
         else
-            top.down(render_rows - 1).?;
+            viewport_top.down(viewport_rows - 1) orelse
+                pages.getBottomRight(.screen).?;
         const top_y = t.screens.active.pages.pointFromPin(.screen, top).?.screen.y;
         const bot_y = t.screens.active.pages.pointFromPin(.screen, bot).?.screen.y;
 
@@ -412,6 +442,7 @@ pub const State = struct {
                 t,
                 top_y,
                 bot_y,
+                y_shift,
                 &image,
                 p,
                 origin,
@@ -443,6 +474,7 @@ pub const State = struct {
                     &virtual_p,
                     cell_size,
                     top_y,
+                    y_shift,
                 ) catch |err| {
                     // For errors we log and continue. We try to place
                     // other placements even if one fails.
@@ -497,8 +529,8 @@ pub const State = struct {
                 // Viewport-relative signed position; cull placements
                 // entirely outside the viewport.
                 const x: i64 = @as(i64, origin.x) + pr.horizontal_offset;
-                const y: i64 = @as(i64, origin.y) + pr.vertical_offset;
-                if (y >= t.rows or y + grid.rows - 1 < 0) continue;
+                const y: i64 = @as(i64, origin.y) + pr.vertical_offset + top_rows;
+                if (y >= render_rows or y + grid.rows - 1 < y_shift) continue;
                 if (x >= t.cols or x + grid.cols - 1 < 0) continue;
 
                 self.appendKittyPlacement(
@@ -575,6 +607,7 @@ pub const State = struct {
         t: *const terminal.Terminal,
         top_y: u32,
         bot_y: u32,
+        y_shift: i32,
         image: *const terminal.kitty.graphics.Image,
         p: *const terminal.kitty.graphics.ImageStorage.Placement,
         origin: Origin,
@@ -611,7 +644,7 @@ pub const State = struct {
 
         // Viewport-relative position. Offsets so extreme that the
         // position is unrepresentable have no renderable pixels.
-        const y_pos = std.math.cast(i32, img_top_y - top_y) orelse return;
+        const y_pos = std.math.cast(i32, img_top_y - top_y + y_shift) orelse return;
         const x_pos = std.math.cast(i32, img_left_x) orelse return;
 
         try self.appendKittyPlacement(alloc, t, image, p, x_pos, y_pos);
@@ -667,6 +700,7 @@ pub const State = struct {
         p: *const terminal.kitty.graphics.unicode.Placement,
         cell_size: CellSize,
         top_y: u32,
+        y_shift: i32,
     ) PrepImageError!void {
         const storage = &t.screens.active.kitty_images;
         const image = storage.imageById(p.image_id) orelse {
@@ -696,7 +730,7 @@ pub const State = struct {
             rp.top_left,
         ).?.screen.y;
         const y_pos: i32 =
-            @as(i32, @intCast(screen_y)) - @as(i32, @intCast(top_y));
+            @as(i32, @intCast(screen_y)) - @as(i32, @intCast(top_y)) + y_shift;
 
         // Prepare the image for the GPU and store the placement.
         try self.prepKittyImage(alloc, &image);
@@ -1435,6 +1469,55 @@ test "kitty renderer relative placement with negative offsets" {
     const child = state.kitty_placements.items[1];
     try testing.expectEqual(@as(i32, -1), child.x);
     try testing.expectEqual(@as(i32, -1), child.y);
+}
+
+test "remux: kitty renderer places images in the top overscan rows below the history they show" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var t = try terminal.Terminal.init(io, alloc, .{ .cols = 10, .rows = 3 });
+    defer t.deinit(alloc);
+    t.width_px = 100;
+    t.height_px = 30;
+    var state: State = .empty;
+    defer state.deinit(alloc);
+
+    const storage = &t.screens.active.kitty_images;
+    const pixels = try alloc.alloc(u8, 3);
+    @memset(pixels, 0);
+    try storage.addImage(io, alloc, t.screens.active, .{
+        .id = 1,
+        .width = 1,
+        .height = 1,
+        .format = .rgb,
+        .data = .{ .complete = pixels },
+    });
+    const pin = try t.screens.active.pages.trackPin(
+        t.screens.active.pages.pin(.{ .active = .{ .x = 0, .y = 0 } }).?,
+    );
+    try storage.addPlacement(io, alloc, t.screens.active, 1, 1, .{
+        .location = .{ .pin = pin },
+        .columns = 1,
+        .rows = 1,
+    });
+
+    // No history: grid row 0 is cell row 2.
+    state.kittyUpdateOverscan(alloc, &t, .{ .width = 10, .height = 10 }, t.rows + 2, 2);
+    try testing.expectEqual(@as(usize, 1), state.kitty_placements.items.len);
+    try testing.expectEqual(@as(i32, 2), state.kitty_placements.items[0].y);
+
+    // Scrolled into the history just above the viewport: cell row 1.
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("\r\n\r\n\r\n");
+    state.kittyUpdateOverscan(alloc, &t, .{ .width = 10, .height = 10 }, t.rows + 2, 2);
+    try testing.expectEqual(@as(usize, 1), state.kitty_placements.items.len);
+    try testing.expectEqual(@as(i32, 1), state.kitty_placements.items[0].y);
+
+    // Without top rows it is above the viewport and not drawn.
+    state.kittyUpdate(alloc, &t, .{ .width = 10, .height = 10 }, t.rows);
+    try testing.expectEqual(@as(usize, 0), state.kitty_placements.items.len);
 }
 
 test "kitty renderer positions relative placements from virtual parent placeholders" {

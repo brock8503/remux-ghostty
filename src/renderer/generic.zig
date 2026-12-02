@@ -70,14 +70,37 @@ fn visibleRenderGridBelow(
     render_rows: terminal.size.CellCountInt,
     bottom_rows: terminal.size.CellCountInt,
 ) renderer.GridSize {
+    return visibleRenderGridOverscan(cells_size, state, render_rows, 0, bottom_rows);
+}
+
+/// As `visibleRenderGridBelow`, with `top_rows` host rows drawn above the
+/// canonical grid (see `top_overscan_rows`) also part of the visible grid.
+fn visibleRenderGridOverscan(
+    cells_size: renderer.GridSize,
+    state: *const terminal.RenderState,
+    render_rows: terminal.size.CellCountInt,
+    top_rows: terminal.size.CellCountInt,
+    bottom_rows: terminal.size.CellCountInt,
+) renderer.GridSize {
     var result = cells_size;
     if (result.columns == state.cols and
         result.rows == render_rows and
         render_rows > state.rows)
     {
-        result.rows = @min(render_rows, state.rows +| bottom_rows);
+        result.rows = @min(render_rows, top_rows +| state.rows +| bottom_rows);
     }
     return result;
+}
+
+/// The first `row_data` index (and cell row) that holds a row when
+/// `top_rows` host rows are requested above the viewport. The rows above
+/// it have no history to show: they stay blank, so the canonical grid
+/// always starts at cell row `top_rows`.
+fn firstTopOverscanRow(
+    state: *const terminal.RenderState,
+    top_rows: terminal.size.CellCountInt,
+) usize {
+    return @as(usize, top_rows) -| state.overscan.above;
 }
 
 const ScreenSizeUniformInputs = struct {
@@ -103,11 +126,22 @@ fn screenSizeUniformInputsBelow(
     render_rows: terminal.size.CellCountInt,
     bottom_rows: terminal.size.CellCountInt,
 ) ScreenSizeUniformInputs {
+    return screenSizeUniformInputsOverscan(size, cells_size, state, render_rows, 0, bottom_rows);
+}
+
+fn screenSizeUniformInputsOverscan(
+    size: renderer.Size,
+    cells_size: renderer.GridSize,
+    state: *const terminal.RenderState,
+    render_rows: terminal.size.CellCountInt,
+    top_rows: terminal.size.CellCountInt,
+    bottom_rows: terminal.size.CellCountInt,
+) ScreenSizeUniformInputs {
     return .{
         .screen = size.screen,
         .padding = size.padding,
         .cell = size.cell,
-        .visible_grid = visibleRenderGridBelow(cells_size, state, render_rows, bottom_rows),
+        .visible_grid = visibleRenderGridOverscan(cells_size, state, render_rows, top_rows, bottom_rows),
     };
 }
 
@@ -403,6 +437,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Presentation rows the host draws below the canonical grid, under
         /// its own chrome. See `overscanBelow`.
         bottom_overscan_rows: terminal.size.CellCountInt = 0,
+        /// Presentation rows the host draws above the canonical grid, under
+        /// its own chrome. They show the history above the viewport when
+        /// there is any and are blank otherwise. They are the first cell
+        /// rows, so every cell row (and `terminal_state.cursor.viewport.y`
+        /// once updated) is the `row_data` index: `top_overscan_rows` plus
+        /// the viewport y.
+        top_overscan_rows: terminal.size.CellCountInt = 0,
 
         /// The number of frames since the last terminal state reset.
         /// We reset the terminal state after ~100,000 frames (about 10 to
@@ -1607,6 +1648,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // Set the overscan request before every update: the state
                 // can be reset to empty (see max_terminal_state_frame_count).
                 self.terminal_state.overscan_request = .{
+                    .above = self.top_overscan_rows,
                     .below = overscanBelowHost(
                         self.terminal_state.overscan_request.below,
                         scroll_cell_offset,
@@ -1625,6 +1667,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         &self.terminal_state,
                         state.terminal.screens.active,
                     )) |viewport| self.terminal_state.cursor.viewport = viewport;
+                }
+                // Top overscan rows come first: from here on a cursor row
+                // is a cell row (the `row_data` index), not a viewport y.
+                if (self.top_overscan_rows > 0) {
+                    self.render_rows += self.top_overscan_rows;
+                    if (self.terminal_state.cursor.viewport) |*vp| vp.y += self.top_overscan_rows;
                 }
 
                 // Remux: copy the predicted echo with the cells it covers.
@@ -1709,7 +1757,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     // our image state that drawFrame uses.
                     self.draw_mutex.lockUncancelable(global.io());
                     defer self.draw_mutex.unlock(global.io());
-                    self.images.kittyUpdate(
+                    self.images.kittyUpdateOverscan(
                         self.alloc,
                         state.terminal,
                         .{
@@ -1717,6 +1765,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                             .height = self.grid_metrics.cell_height,
                         },
                         self.render_rows,
+                        self.top_overscan_rows,
                     );
                 }
 
@@ -2045,11 +2094,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
             if (!std.meta.eql(
                 self.screen_size_uniform_inputs,
-                screenSizeUniformInputsBelow(
+                screenSizeUniformInputsOverscan(
                     self.size,
                     self.cells.size,
                     &self.terminal_state,
                     self.render_rows,
+                    self.top_overscan_rows,
                     self.bottom_overscan_rows,
                 ),
             )) self.updateScreenSizeUniforms();
@@ -2459,6 +2509,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.bottom_overscan_rows = rows;
         }
 
+        pub fn setTopOverscanRows(self: *Self, rows: terminal.size.CellCountInt) void {
+            self.top_overscan_rows = rows;
+        }
+
         pub fn setScreenSize(
             self: *Self,
             size: renderer.Size,
@@ -2482,11 +2536,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         ///
         /// Caller must hold the draw mutex.
         fn updateScreenSizeUniforms(self: *Self) void {
-            const inputs = screenSizeUniformInputsBelow(
+            const inputs = screenSizeUniformInputsOverscan(
                 self.size,
                 self.cells.size,
                 &self.terminal_state,
                 self.render_rows,
+                self.top_overscan_rows,
                 self.bottom_overscan_rows,
             );
             const terminal_size = inputs.screen.subPadding(inputs.padding);
@@ -2911,6 +2966,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.render_rows,
                 self.cells.size.rows,
             );
+            const first_row = firstTopOverscanRow(state, self.top_overscan_rows);
 
             // Determine our x/y range for preedit. We don't want to render anything
             // here because we will render the preedit separately.
@@ -2946,6 +3002,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 row_highlights[0..row_len],
             ) |y_usize, row, *cells, *dirty, selection, *highlights| {
                 const y: terminal.size.CellCountInt = @intCast(y_usize);
+
+                // Top overscan rows with no history above them hold no
+                // row (their entries are unused) and stay blank. A change
+                // in how many exist is a full rebuild, which cleared them.
+                if (y_usize < first_row) continue;
 
                 if (!rebuild) {
                     // Only rebuild if we are doing a full rebuild or this row is dirty.
@@ -3483,9 +3544,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // an underline, in which case use a double underline to
                 // distinguish them.
                 const underline: terminal.Attribute.Underline = underline: {
-                    if (links.contains(.{
+                    if (y >= self.top_overscan_rows and links.contains(.{
                         .x = @intCast(x),
-                        .y = @intCast(y),
+                        .y = @intCast(y - self.top_overscan_rows),
                     })) {
                         break :underline if (style.flags.underline == .single)
                             .double
@@ -4012,6 +4073,61 @@ test "bottom overscan rows stay in the visible grid" {
         renderer.GridSize{ .columns = 80, .rows = 31 },
         visibleRenderGridBelow(.{ .columns = 80, .rows = 32 }, &state, 32, 7),
     );
+}
+
+test "remux: top overscan rows stay in the visible grid" {
+    const testing = std.testing;
+    var state: terminal.RenderState = .empty;
+    state.rows = 24;
+    state.cols = 80;
+
+    // Three host rows above the grid, none below.
+    try testing.expectEqualDeep(
+        renderer.GridSize{ .columns = 80, .rows = 27 },
+        visibleRenderGridOverscan(.{ .columns = 80, .rows = 27 }, &state, 27, 3, 0),
+    );
+    // Both, scrolled back by whole rows.
+    try testing.expectEqualDeep(
+        renderer.GridSize{ .columns = 80, .rows = 34 },
+        visibleRenderGridOverscan(.{ .columns = 80, .rows = 34 }, &state, 34, 3, 7),
+    );
+    // Mid-row: the fractional row past the bottom rows is still clipped.
+    try testing.expectEqualDeep(
+        renderer.GridSize{ .columns = 80, .rows = 34 },
+        visibleRenderGridOverscan(.{ .columns = 80, .rows = 35 }, &state, 35, 3, 7),
+    );
+}
+
+test "remux: top overscan rows show history when there is any and start the grid below them" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 10, .rows = 3 });
+    defer t.deinit(alloc);
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    state.overscan_request = .{ .above = 2 };
+
+    // A fresh screen has no history: both top rows are blank and the grid
+    // starts at cell row 2.
+    try state.update(alloc, &t);
+    try testing.expectEqual(@as(usize, 2), firstTopOverscanRow(&state, 2));
+    try testing.expectEqual(@as(usize, 2), state.viewportStart());
+
+    // One history row: it fills the lower top row.
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("a\r\nb\r\nc\r\nd");
+    try state.update(alloc, &t);
+    try testing.expectEqual(@as(usize, 1), firstTopOverscanRow(&state, 2));
+    const cells = state.row_data.items(.cells)[1];
+    try testing.expectEqual(@as(u21, 'a'), cells.get(0).raw.codepoint());
+    // Cell row 2 is still grid row 0.
+    try testing.expectEqual(@as(u21, 'b'), state.row_data.items(.cells)[2].get(0).raw.codepoint());
+
+    // Enough history fills both.
+    stream.nextSlice("\r\ne");
+    try state.update(alloc, &t);
+    try testing.expectEqual(@as(usize, 0), firstTopOverscanRow(&state, 2));
 }
 
 test "overscan below covers host rows only while scrolled back" {

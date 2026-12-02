@@ -51,6 +51,9 @@ pub const Message = union(enum) {
     /// Presentation rows drawn below the canonical grid, under host chrome.
     bottom_overscan_rows: u16,
 
+    /// Presentation rows drawn above the canonical grid, under host chrome.
+    top_overscan_rows: u16,
+
     /// The derived configuration to update the renderer with.
     change_config: struct {
         alloc: Allocator,

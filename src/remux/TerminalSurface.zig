@@ -43,6 +43,8 @@ visible: std.atomic.Value(bool),
 focused: bool,
 /// Presentation rows drawn below the canonical grid. See `setBottomOverscanRows`.
 bottom_overscan_rows: u16 = 0,
+/// Presentation rows drawn above the canonical grid. See `setTopOverscanRows`.
+top_overscan_rows: u16 = 0,
 
 /// Synchronous admission boundary for already encoded terminal input. The
 /// callback borrows `data` only until it returns and must copy or enqueue it
@@ -400,6 +402,27 @@ pub fn setBottomOverscanRows(self: *TerminalSurface, rows: u16) !void {
     if (self.bottom_overscan_rows == rows) return;
     try self.queueAndWake(.{ .bottom_overscan_rows = rows });
     self.bottom_overscan_rows = rows;
+}
+
+/// Draw `rows` presentation rows above the canonical grid, for a host that
+/// lays its own chrome over the top of the surface. They show the history
+/// above the viewport where there is any and are blank otherwise, so the
+/// canonical grid's first row starts `rows` cells below the top padding.
+/// Pointer, selection, link and image points, and cursor and selection
+/// geometry, account for them. The canonical terminal geometry is unchanged.
+pub fn setTopOverscanRows(self: *TerminalSurface, rows: u16) !void {
+    if (self.top_overscan_rows == rows) return;
+    try self.queueAndWake(.{ .top_overscan_rows = rows });
+    self.top_overscan_rows = rows;
+}
+
+/// The surface size as the pointer sees it: the top overscan rows are part
+/// of the top padding, so grid row 0 is the canonical grid's first row.
+fn pointerSize(self: *const TerminalSurface) rendererpkg.Size {
+    var size = self.size;
+    size.padding.top +|= std.math.mul(u32, self.top_overscan_rows, size.cell.height) catch
+        std.math.maxInt(u32);
+    return size;
 }
 
 pub fn desiredGridSize(self: *const TerminalSurface) rendererpkg.GridSize {
@@ -894,7 +917,7 @@ pub fn pointerPosition(
     self.interaction.mods = mods.binding();
     if (self.remoteMouseLocked()) {
         self.cancelLocalGestureLocked();
-        var opts: input.mouse_encode.Options = .fromTerminal(term, self.size);
+        var opts: input.mouse_encode.Options = .fromTerminal(term, self.pointerSize());
         opts.any_button_pressed = self.interaction.reported_pressed.count() != 0;
         snapshot = .{
             .event = .{
@@ -917,7 +940,7 @@ pub fn pointerPosition(
                     .rectangle = SurfaceMouse.isRectangleSelectState(mods),
                     .word_boundary_codepoints = self.interaction_config.word_chars,
                     .geometry = .{
-                        .columns = self.size.grid().columns,
+                        .columns = self.pointerSize().grid().columns,
                         .cell_width = self.size.cell.width,
                         .padding_left = self.size.padding.left,
                         .screen_height = self.size.screen.height,
@@ -976,7 +999,7 @@ pub fn mouseButton(
             .press => reported_pressed.set(index),
             .release => reported_pressed.unset(index),
         }
-        var opts: input.mouse_encode.Options = .fromTerminal(term, self.size);
+        var opts: input.mouse_encode.Options = .fromTerminal(term, self.pointerSize());
         opts.any_button_pressed = reported_pressed.count() != 0;
         snapshot = .{
             .event = .{
@@ -1131,7 +1154,7 @@ fn validPointerCoordinates(
     y: f64,
 ) bool {
     return validPointerCoordinate(x, self.size.padding.left) and
-        validPointerCoordinate(y, self.size.padding.top);
+        validPointerCoordinate(y, self.pointerSize().padding.top);
 }
 
 fn validPointerCoordinate(value: f64, padding: u32) bool {
@@ -1157,20 +1180,21 @@ fn rendererPointLocked(
     if (x < 0 or y < 0 or
         x > @as(f64, @floatFromInt(self.size.screen.width)) or
         y > @as(f64, @floatFromInt(self.size.screen.height))) return null;
+    const size = self.pointerSize();
     const grid = (rendererpkg.Coordinate{ .surface = .{ .x = x, .y = y } })
-        .convert(.grid, self.size).grid;
+        .convert(.grid, size).grid;
     if (self.runtime.state.scroll_cell_offset == 0) {
         return .{ .x = grid.x, .y = grid.y };
     }
 
     const cell_height: f64 = @floatFromInt(self.size.cell.height);
-    const grid_height = @as(f64, @floatFromInt(self.size.grid().rows)) *
+    const grid_height = @as(f64, @floatFromInt(size.grid().rows)) *
         cell_height;
     const terminal_y = @min(
         grid_height,
         @max(
             0,
-            y - @as(f64, @floatFromInt(self.size.padding.top)),
+            y - @as(f64, @floatFromInt(size.padding.top)),
         ),
     );
     const row_float = terminal_y / cell_height +
@@ -1192,9 +1216,32 @@ fn pointerPinLocked(
     const x: f64 = @floatCast(x_value);
     const y: f64 = @floatCast(y_value);
     const viewport = self.rendererPointLocked(x, y) orelse return null;
-    return self.shared.terminal.screens.active.pages.pin(.{
+    const pages = &self.shared.terminal.screens.active.pages;
+    // In the top overscan rows the point is in the history above the
+    // viewport, or on nothing when there is none.
+    if (self.rowsAboveViewportLocked(y)) |above| {
+        var top = pages.pin(.{ .viewport = .{ .x = viewport.x, .y = 0 } }) orelse
+            return null;
+        top = top.up(above) orelse return null;
+        return top;
+    }
+    return pages.pin(.{
         .viewport = viewport,
     });
+}
+
+/// How many rows above the viewport's top row a point in the top overscan
+/// rows is, or null when it is not above the canonical grid.
+fn rowsAboveViewportLocked(self: *const TerminalSurface, y: f64) ?usize {
+    if (self.top_overscan_rows == 0) return null;
+    const cell_height: f64 = @floatFromInt(self.size.cell.height);
+    if (!(cell_height > 0)) return null;
+    const grid_top: f64 = @floatFromInt(self.pointerSize().padding.top);
+    const row = (y - grid_top) / cell_height + self.runtime.state.scroll_cell_offset;
+    if (row >= 0) return null;
+    const above = @ceil(-row);
+    if (above > @as(f64, @floatFromInt(self.top_overscan_rows)) + 1) return null;
+    return @intFromFloat(above);
 }
 
 fn selectionPinLocked(
@@ -1246,28 +1293,49 @@ fn cellGeometryLocked(
     self: *const TerminalSurface,
     pin: terminal.Pin,
 ) CellGeometry {
-    const point = self.shared.terminal.screens.active.pages.pointFromPin(
-        .viewport,
-        pin,
-    ) orelse return .{};
-    return self.cellGeometryAtViewportCoordinateLocked(point.viewport);
+    const pages = &self.shared.terminal.screens.active.pages;
+    if (pages.pointFromPin(.viewport, pin)) |point| {
+        return self.cellGeometryAtViewportCoordinateLocked(point.viewport);
+    }
+    // A pin in the history drawn in the top overscan rows.
+    if (self.top_overscan_rows == 0) return .{};
+    const pin_y = (pages.pointFromPin(.screen, pin) orelse return .{}).screen.y;
+    const top = pages.getTopLeft(.viewport);
+    const top_y = (pages.pointFromPin(.screen, top) orelse return .{}).screen.y;
+    if (pin_y >= top_y) return .{};
+    return self.cellGeometryAtRowLocked(
+        pin.x,
+        -@as(f64, @floatFromInt(top_y - pin_y)),
+    );
 }
 
 fn cellGeometryAtViewportCoordinateLocked(
     self: *const TerminalSurface,
     coord: terminal.point.Coordinate,
 ) CellGeometry {
+    return self.cellGeometryAtRowLocked(coord.x, @floatFromInt(coord.y));
+}
+
+/// Geometry of the cell at column `col` and viewport row `row`, negative
+/// in the history drawn in the top overscan rows.
+fn cellGeometryAtRowLocked(
+    self: *const TerminalSurface,
+    col: anytype,
+    row: f64,
+) CellGeometry {
     const cell_width: f64 = @floatFromInt(self.size.cell.width);
     const cell_height: f64 = @floatFromInt(self.size.cell.height);
-    const grid = self.size.grid();
+    const size = self.pointerSize();
+    const grid = size.grid();
     const left: f64 = @floatFromInt(self.size.padding.left);
+    const grid_top: f64 = @floatFromInt(size.padding.top);
+    // Rows drawn start at the top padding, above the top overscan rows.
     const top: f64 = @floatFromInt(self.size.padding.top);
     const right = left + @as(f64, @floatFromInt(grid.columns)) * cell_width;
-    const bottom = top + @as(f64, @floatFromInt(grid.rows)) * cell_height;
-    const x = left + @as(f64, @floatFromInt(coord.x)) * cell_width;
-    const y = top +
-        (@as(f64, @floatFromInt(coord.y)) -
-            self.runtime.state.scroll_cell_offset) * cell_height;
+    const bottom = grid_top + @as(f64, @floatFromInt(grid.rows)) * cell_height;
+    const x = left + @as(f64, @floatFromInt(col)) * cell_width;
+    const y = grid_top +
+        (row - self.runtime.state.scroll_cell_offset) * cell_height;
     if (x >= right or x + cell_width <= left or
         y >= bottom or y + cell_height <= top) return .{};
 
@@ -1501,7 +1569,7 @@ fn scrollWithPointer(
         .y = y,
         .pointer = if (pointer) |given| given.pos else self.interaction.pointer,
         .mods = if (pointer) |given| given.mods.binding() else self.interaction.mods,
-        .opts = .fromTerminal(term, self.size),
+        .opts = .fromTerminal(term, self.pointerSize()),
         .last_cell = self.interaction.last_reported_cell,
         .any_button_pressed = self.interaction.reported_pressed.count() != 0,
         .cursor_keys = term.modes.get(.cursor_keys),
@@ -4196,4 +4264,117 @@ test "image_at converts rgb to rgba" {
         &.{ 10, 20, 30, 255, 40, 50, 60, 255 },
         image.rgba,
     );
+}
+
+test "terminal surface top overscan rows move grid row 0 down" {
+    const testing = std.testing;
+    const shared = try Shared.init(testing.io, testing.allocator, .{
+        .cols = 10,
+        .rows = 3,
+        .max_scrollback_bytes = 10_000,
+    });
+    defer shared.release();
+    var surface = testSurface(testing.allocator, shared, null);
+    // Two top rows, three canonical rows: five rows of 20 pixels.
+    surface.size = .{
+        .screen = .{ .width = 100, .height = 100 },
+        .cell = .{ .width = 10, .height = 20 },
+        .padding = .{},
+    };
+    surface.top_overscan_rows = 2;
+
+    // The cursor on grid row 0 is drawn at top rows * cell height.
+    var geometry = surface.cursorGeometry();
+    try testing.expect(geometry.visible);
+    try testing.expectEqual(@as(f64, 40), geometry.y_px);
+    testFeed(shared, "\x1b[3;4H");
+    geometry = surface.cursorGeometry();
+    try testing.expectEqual(@as(f64, 30), geometry.x_px);
+    try testing.expectEqual(@as(f64, 80), geometry.y_px);
+
+    shared.mutex.lockUncancelable(global.io());
+    defer shared.mutex.unlock(global.io());
+    const pages = &shared.terminal.screens.active.pages;
+    // A point on grid row 0 is the viewport's first row.
+    const row0 = surface.pointerPinLocked(5, 45).?;
+    try testing.expectEqual(@as(u32, 0), pages.pointFromPin(.viewport, row0).?.viewport.y);
+    // Without history, a point in the top rows is on nothing, not row 0.
+    try testing.expect(surface.pointerPinLocked(5, 25) == null);
+    try testing.expect((try surface.selectionPinLocked(5, 5)) == null);
+}
+
+test "terminal surface top overscan rows hit the history above the viewport" {
+    const testing = std.testing;
+    const shared = try Shared.init(testing.io, testing.allocator, .{
+        .cols = 10,
+        .rows = 3,
+        .max_scrollback_bytes = 10_000,
+    });
+    defer shared.release();
+    var surface = testSurface(testing.allocator, shared, null);
+    surface.size = .{
+        .screen = .{ .width = 100, .height = 100 },
+        .cell = .{ .width = 10, .height = 20 },
+        .padding = .{},
+    };
+    surface.top_overscan_rows = 2;
+    // a and b scroll into history; c, d, e are the grid.
+    testFeed(shared, "a\r\nb\r\nc\r\nd\r\ne");
+
+    {
+        shared.mutex.lockUncancelable(global.io());
+        defer shared.mutex.unlock(global.io());
+        const pages = &shared.terminal.screens.active.pages;
+        const just_above = surface.pointerPinLocked(5, 25).?;
+        try testing.expectEqual(@as(u32, 1), pages.pointFromPin(.screen, just_above).?.screen.y);
+        const two_above = (try surface.selectionPinLocked(5, 5)).?;
+        try testing.expectEqual(@as(u32, 0), pages.pointFromPin(.screen, two_above).?.screen.y);
+        const grid_row0 = surface.pointerPinLocked(5, 45).?;
+        try testing.expectEqual(@as(u32, 2), pages.pointFromPin(.screen, grid_row0).?.screen.y);
+    }
+
+    // A drag from the top rows onto grid row 0 selects history text.
+    try testing.expectEqual(
+        InputResult.consumed_no_output,
+        surface.pointerPosition(1, 25, .{}),
+    );
+    try testing.expectEqual(
+        InputResult.consumed_no_output,
+        surface.mouseButton(.press, .left, .{}),
+    );
+    _ = surface.pointerPosition(9, 45, .{});
+    _ = surface.mouseButton(.release, .left, .{});
+    // The selection's start is drawn in the top rows, its end on grid row 0.
+    const snapshot = surface.selectionSnapshot();
+    try testing.expect(snapshot.active);
+    try testing.expect(snapshot.start.visible);
+    try testing.expectEqual(@as(f64, 20), snapshot.start.y_px);
+    try testing.expectEqual(@as(f64, 40), snapshot.end.y_px);
+    const text = try surface.selectedText();
+    defer surface.freeSelectedText(text);
+    try testing.expectEqualStrings("b\nc", text);
+}
+
+test "remux: image_at in the top overscan rows hits history, not grid row 0" {
+    const testing = std.testing;
+    const shared = try testImageSurfaceShared();
+    defer shared.release();
+    var surface = testSurface(testing.allocator, shared, null);
+    surface.size.screen.height = 100;
+    surface.top_overscan_rows = 2;
+
+    const px = [_]u8{ 9, 9, 9, 255 };
+    // Active row 0, one row tall: grid row 0, drawn below the top rows.
+    try testPlaceImage(shared, 4, .rgba, 1, 1, &px, 0, 0, 1, 1, 0);
+    try testing.expect(try surface.imageAt(testing.allocator, 5, 5) == null);
+    try testing.expect(try surface.imageAt(testing.allocator, 5, 25) == null);
+    var image = (try surface.imageAt(testing.allocator, 5, 45)).?;
+    testing.allocator.free(image.rgba);
+
+    // Scrolled into history, the image is under the top row just above.
+    testFeed(shared, "\r\n\r\n\r\n");
+    try testing.expect(try surface.imageAt(testing.allocator, 5, 45) == null);
+    image = (try surface.imageAt(testing.allocator, 5, 25)).?;
+    try testing.expectEqualSlices(u8, &px, image.rgba);
+    testing.allocator.free(image.rgba);
 }

@@ -423,6 +423,11 @@ fn drainMailbox(self: *Thread) !void {
                 self.renderer.markDirty();
             },
 
+            .top_overscan_rows => |v| {
+                self.renderer.setTopOverscanRows(v);
+                self.renderer.markDirty();
+            },
+
             .change_config => |config| {
                 defer config.alloc.destroy(config.thread);
                 defer config.alloc.destroy(config.impl);
