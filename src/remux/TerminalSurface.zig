@@ -4092,6 +4092,31 @@ test "image_at returns the image under a unicode placeholder" {
     try testing.expect(try surface.imageAt(testing.allocator, 45, 5) == null);
 }
 
+test "image_at returns the image under placeholders with explicit diacritics" {
+    const testing = std.testing;
+    const shared = try testImageSurfaceShared();
+    defer shared.release();
+    var surface = testSurface(testing.allocator, shared, null);
+
+    const red = [_]u8{ 255, 0, 0, 255 } ** 4;
+    try testAddVirtualImage(shared, 9, &red);
+    // Row 0 / column 0 and row 0 / column 1 of image 9, given by the
+    // row and column diacritics (U+0305 is 0, U+030D is 1).
+    testFeed(
+        shared,
+        "\x1b[1;3H\x1b[38;5;9m" ++
+            "\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{0305}\u{030D}\x1b[39m",
+    );
+
+    const image = (try surface.imageAt(testing.allocator, 35, 5)).?;
+    defer testing.allocator.free(image.rgba);
+    try testing.expectEqual(@as(u32, 2), image.width);
+    try testing.expectEqualSlices(u8, &red, image.rgba);
+
+    // The plain cell right after the placeholders is not part of it.
+    try testing.expect(try surface.imageAt(testing.allocator, 45, 5) == null);
+}
+
 test "image_at misses outside the placement" {
     const testing = std.testing;
     const shared = try testImageSurfaceShared();
