@@ -39,6 +39,10 @@ pub const Parser = struct {
     block_head: [block_head_capacity]u8 = undefined,
     block_head_len: usize = 0,
 
+    /// The last notification was a `%subscription-changed`, so lines up to
+    /// the next '%' are the rest of its value rather than broken framing.
+    after_subscription: bool = false,
+
     /// Bytes kept from the start of a block whose data is dropped.
     pub const block_head_capacity = 16;
 
@@ -64,6 +68,12 @@ pub const Parser = struct {
         /// buffer holds only the start of the current line, enough to
         /// recognize the block's guard.
         block_overflow,
+
+        /// On a line after a `%subscription-changed` that doesn't start with
+        /// '%': the rest of a value with a newline, which tmux writes as is.
+        /// Dropped up to its newline; the buffer is left alone, as the
+        /// notification's name and value point into it.
+        subscription_tail,
     };
 
     /// The longest `%end` or `%error` guard line tmux prints: two u64
@@ -106,11 +116,21 @@ pub const Parser = struct {
             // be wrapped in '%begin/%end' orelse we expect a notification.
             // Return an exit notification.
             .idle => if (byte != '%') {
+                if (self.after_subscription) {
+                    self.state = .subscription_tail;
+                    return null;
+                }
                 self.broken();
                 return .{ .exit = &.{} };
             } else {
+                self.after_subscription = false;
                 self.buffer.clearRetainingCapacity();
                 self.state = .notification;
+            },
+
+            .subscription_tail => {
+                if (byte == '\n') self.state = .idle;
+                return null;
             },
 
             // If we're in a notification and its not a newline then
@@ -452,6 +472,7 @@ pub const Parser = struct {
             // Important: do not clear the buffer because name and value
             // point into it.
             self.state = .idle;
+            self.after_subscription = true;
             return .{ .subscription_changed = .{
                 .name = head[0..name_end],
                 .value = rest[sep + 3 ..],
@@ -1668,3 +1689,34 @@ test "tmux subscription-changed name with spaces" {
     try testing.expectEqualStrings("a : b", n.subscription_changed.value);
 }
 
+test "tmux subscription-changed value with a newline keeps the session" {
+    // tmux 3.6a writes a value's newline as is, so the rest of the value
+    // comes on lines without a `%`. They are dropped rather than taken for
+    // broken framing, which would end the control session.
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var c: Parser = .{ .buffer = .init(alloc) };
+    defer c.deinit();
+    for ("%subscription-changed nl $0 @0 0 %0 : line1") |byte| try testing.expect(try c.put(byte) == null);
+    const n = (try c.put('\n')).?;
+    try testing.expect(n == .subscription_changed);
+    try testing.expectEqualStrings("nl", n.subscription_changed.name);
+    try testing.expectEqualStrings("line1", n.subscription_changed.value);
+    for ("line2\nline3\n%sessions-changed") |byte| try testing.expect(try c.put(byte) == null);
+    try testing.expect((try c.put('\n')).? == .sessions_changed);
+    try testing.expect(!c.isBroken());
+}
+
+test "tmux output without a percent sign is still broken framing" {
+    // Only lines after a subscription change are dropped.
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var c: Parser = .{ .buffer = .init(alloc) };
+    defer c.deinit();
+    for ("%sessions-changed") |byte| try testing.expect(try c.put(byte) == null);
+    try testing.expect((try c.put('\n')).? == .sessions_changed);
+    try testing.expect((try c.put('x')).? == .exit);
+    try testing.expect(c.isBroken());
+}
