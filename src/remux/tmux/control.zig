@@ -435,20 +435,25 @@ pub const Parser = struct {
                 log.warn("failed to match notification cmd={s} line=\"{s}\"", .{ cmd, line });
                 break :cmd;
             }
-            const name_end = std.mem.indexOfScalarPos(u8, rest, 1, ' ') orelse {
+            // A name never holds a `:`, so the first ` : ` ends the fields.
+            const sep = std.mem.indexOfPos(u8, rest, 1, " : ") orelse {
                 log.warn("failed to match notification cmd={s} line=\"{s}\"", .{ cmd, line });
                 break :cmd;
             };
-            const sep = std.mem.indexOfPos(u8, rest, name_end, " : ") orelse {
-                log.warn("failed to match notification cmd={s} line=\"{s}\"", .{ cmd, line });
-                break :cmd;
-            };
+            // The name may hold spaces; tmux prints four fields after it.
+            const head = rest[1..sep];
+            var name_end = head.len;
+            var fields: usize = 0;
+            while (fields < 4) : (fields += 1) {
+                name_end = std.mem.lastIndexOfScalar(u8, head[0..name_end], ' ') orelse break;
+            }
+            if (fields < 4) name_end = std.mem.indexOfScalar(u8, head, ' ') orelse head.len;
 
             // Important: do not clear the buffer because name and value
             // point into it.
             self.state = .idle;
             return .{ .subscription_changed = .{
-                .name = rest[1..name_end],
+                .name = head[0..name_end],
                 .value = rest[sep + 3 ..],
             } };
         } else if (std.mem.eql(u8, cmd, "%session-window-changed")) cmd: {
@@ -1648,3 +1653,18 @@ test "tmux subscription-changed without a value is dropped" {
     for ("%subscription-changed voicemux-rev $1 - - -\n%sessions-changed") |byte| try testing.expect(try c.put(byte) == null);
     try testing.expect((try c.put('\n')).? == .sessions_changed);
 }
+
+test "tmux subscription-changed name with spaces" {
+    // tmux 3.6a takes any name without a `:`, and prints four fields after it.
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var c: Parser = .{ .buffer = .init(alloc) };
+    defer c.deinit();
+    for ("%subscription-changed two words $0 @0 0 %0 : a : b") |byte| try testing.expect(try c.put(byte) == null);
+    const n = (try c.put('\n')).?;
+    try testing.expect(n == .subscription_changed);
+    try testing.expectEqualStrings("two words", n.subscription_changed.name);
+    try testing.expectEqualStrings("a : b", n.subscription_changed.value);
+}
+
