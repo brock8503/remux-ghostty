@@ -425,6 +425,32 @@ pub const Parser = struct {
             self.buffer.clearRetainingCapacity();
             self.state = .idle;
             return .{ .sessions_changed = {} };
+        } else if (std.mem.eql(u8, cmd, "%subscription-changed")) cmd: {
+            // `%subscription-changed <name> $<session> @<window> <index>
+            // %<pane> ... : <value>`, with `-` for the fields a session's
+            // subscription has none of. Only the name and the value matter,
+            // and the value is everything after the first ` : `.
+            const rest = line[cmd.len..];
+            if (rest.len < 2 or rest[0] != ' ') {
+                log.warn("failed to match notification cmd={s} line=\"{s}\"", .{ cmd, line });
+                break :cmd;
+            }
+            const name_end = std.mem.indexOfScalarPos(u8, rest, 1, ' ') orelse {
+                log.warn("failed to match notification cmd={s} line=\"{s}\"", .{ cmd, line });
+                break :cmd;
+            };
+            const sep = std.mem.indexOfPos(u8, rest, name_end, " : ") orelse {
+                log.warn("failed to match notification cmd={s} line=\"{s}\"", .{ cmd, line });
+                break :cmd;
+            };
+
+            // Important: do not clear the buffer because name and value
+            // point into it.
+            self.state = .idle;
+            return .{ .subscription_changed = .{
+                .name = rest[1..name_end],
+                .value = rest[sep + 3 ..],
+            } };
         } else if (std.mem.eql(u8, cmd, "%session-window-changed")) cmd: {
             var re = oni.Regex.init(
                 "^%session-window-changed \\$([0-9]+) @([0-9]+)$",
@@ -834,6 +860,13 @@ pub const Notification = union(enum) {
 
     /// A session was created or destroyed.
     sessions_changed,
+
+    /// A format this client subscribed to with `refresh-client -B` has a new
+    /// value. Both slices borrow parser storage until the next input byte.
+    subscription_changed: struct {
+        name: []const u8,
+        value: []const u8,
+    },
 
     /// The current window in the session with ID session-id changed to the
     /// window with ID window-id.
@@ -1565,4 +1598,53 @@ test "tmux client-session-changed" {
     try testing.expectEqualStrings("/dev/pts/1", n.client_session_changed.client);
     try testing.expectEqual(2, n.client_session_changed.session_id);
     try testing.expectEqualStrings("mysession", n.client_session_changed.name);
+}
+
+test "tmux subscription-changed" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var c: Parser = .{ .buffer = .init(alloc) };
+    defer c.deinit();
+    for ("%subscription-changed voicemux-rev $1 - - - : 1733200000-42-1") |byte| try testing.expect(try c.put(byte) == null);
+    const n = (try c.put('\n')).?;
+    try testing.expect(n == .subscription_changed);
+    try testing.expectEqualStrings("voicemux-rev", n.subscription_changed.name);
+    try testing.expectEqualStrings("1733200000-42-1", n.subscription_changed.value);
+}
+
+test "tmux subscription-changed pane-level" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var c: Parser = .{ .buffer = .init(alloc) };
+    defer c.deinit();
+    for ("%subscription-changed x $1 @2 0 %3 : a : b\r") |byte| try testing.expect(try c.put(byte) == null);
+    const n = (try c.put('\n')).?;
+    try testing.expect(n == .subscription_changed);
+    try testing.expectEqualStrings("x", n.subscription_changed.name);
+    try testing.expectEqualStrings("a : b", n.subscription_changed.value);
+}
+
+test "tmux subscription-changed empty value" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var c: Parser = .{ .buffer = .init(alloc) };
+    defer c.deinit();
+    for ("%subscription-changed voicemux-rev $1 - - - : ") |byte| try testing.expect(try c.put(byte) == null);
+    const n = (try c.put('\n')).?;
+    try testing.expect(n == .subscription_changed);
+    try testing.expectEqualStrings("voicemux-rev", n.subscription_changed.name);
+    try testing.expectEqualStrings("", n.subscription_changed.value);
+}
+
+test "tmux subscription-changed without a value is dropped" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var c: Parser = .{ .buffer = .init(alloc) };
+    defer c.deinit();
+    for ("%subscription-changed voicemux-rev $1 - - -\n%sessions-changed") |byte| try testing.expect(try c.put(byte) == null);
+    try testing.expect((try c.put('\n')).? == .sessions_changed);
 }

@@ -110,6 +110,7 @@ pub const ControlClient = struct {
         exit: ExitReason,
         windows: []const Viewer.Window,
         pane_changed: Viewer.PaneChange,
+        subscription_changed: Viewer.SubscriptionChange,
         command_complete: CommandCompletion,
         input_failed: []const u8,
     };
@@ -766,6 +767,9 @@ pub const ControlClient = struct {
                     .pane_changed => |change| self.emitHost(.{
                         .pane_changed = change,
                     }),
+                    .subscription_changed => |change| self.emitHost(.{
+                        .subscription_changed = change,
+                    }),
                 };
                 try self.sendPaneReplies();
             }
@@ -839,6 +843,7 @@ const TestActions = struct {
         exit,
         windows: usize,
         pane_changed: usize,
+        subscription_changed,
         command_success: channel_pkg.CommandToken,
         command_error: channel_pkg.CommandToken,
         command_skipped: struct {
@@ -872,6 +877,7 @@ const TestActions = struct {
             },
             .windows => |windows| .{ .windows = windows.len },
             .pane_changed => |change| .{ .pane_changed = change.pane_id },
+            .subscription_changed => .subscription_changed,
             .command_complete => |completion| switch (completion.result) {
                 .success => .{ .command_success = completion.token },
                 .error_block => .{ .command_error = completion.token },

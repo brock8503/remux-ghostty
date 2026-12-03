@@ -198,7 +198,7 @@ const Run = struct {
                     try self.compare(body);
                 }
             },
-            .pane_changed, .input_failed => {},
+            .pane_changed, .input_failed, .subscription_changed => {},
         }
     }
 
@@ -683,7 +683,7 @@ const PasteRun = struct {
                     .body = copy,
                 });
             },
-            .windows, .pane_changed, .input_failed => {},
+            .windows, .pane_changed, .input_failed, .subscription_changed => {},
         }
     }
 

@@ -408,6 +408,11 @@ pub const Viewer = struct {
     };
 
     /// What a `pane_changed` action reports about the pane.
+    pub const SubscriptionChange = struct {
+        name: []const u8,
+        value: []const u8,
+    };
+
     pub const PaneChange = struct {
         pane_id: usize,
 
@@ -446,6 +451,10 @@ pub const Viewer = struct {
         /// The pane exists in `Viewer.panes` and is already updated when this
         /// action is emitted.
         pane_changed: PaneChange,
+
+        /// A format this client subscribed to with `refresh-client -B` has
+        /// a new value. Both slices are borrowed until the next Viewer input.
+        subscription_changed: SubscriptionChange,
 
         pub fn format(self: Action, writer: *std.Io.Writer) !void {
             const T = Action;
@@ -1544,6 +1553,10 @@ pub const Viewer = struct {
                 }
                 shown_stale = true;
             },
+            // Only the host subscribes, so the change is the host's to read.
+            .subscription_changed => |info| return self.singleAction(.{
+                .subscription_changed = .{ .name = info.name, .value = info.value },
+            }),
             .window_renamed => |info| {
                 const changed = self.windowRenamed(info.id, info.name) catch {
                     log.warn("failed to retain window name, becoming defunct", .{});
@@ -1602,6 +1615,7 @@ pub const Viewer = struct {
             .@"continue",
             .window_pane_changed,
             .session_window_changed,
+            .subscription_changed,
             .window_renamed,
             => unreachable,
 

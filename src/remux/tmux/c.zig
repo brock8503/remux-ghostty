@@ -51,6 +51,7 @@ pub const ActionTag = enum(c_int) {
     pane_changed,
     command_complete,
     input_failed,
+    subscription_changed,
 };
 
 pub const ExitReason = enum(c_int) {
@@ -124,6 +125,11 @@ pub const ExitAction = extern struct {
     detail: Bytes,
 };
 
+pub const SubscriptionChange = extern struct {
+    name: Bytes,
+    value: Bytes,
+};
+
 pub const PaneChange = extern struct {
     pane_id: u64,
     render_hold: bool,
@@ -136,6 +142,7 @@ pub const ActionValue = extern union {
     pane_change: PaneChange,
     command: CommandCompletion,
     input_failure: Bytes,
+    subscription_change: SubscriptionChange,
 };
 
 pub const Action = extern struct {
@@ -260,6 +267,17 @@ pub const Client = struct {
                         .pane_id = @intCast(change.pane_id),
                         .render_hold = change.render_hold,
                         .render_hold_generation = change.render_hold_generation,
+                    } },
+                };
+                self.emit(&value);
+            },
+
+            .subscription_changed => |change| {
+                var value: Action = .{
+                    .tag = .subscription_changed,
+                    .value = .{ .subscription_change = .{
+                        .name = .fromSlice(change.name),
+                        .value = .fromSlice(change.value),
                     } },
                 };
                 self.emit(&value);
@@ -673,6 +691,11 @@ const TestContext = struct {
     input_failure_count: usize = 0,
     input_failure_body: [128]u8 = undefined,
     input_failure_len: usize = 0,
+    subscription_count: usize = 0,
+    subscription_name: [64]u8 = undefined,
+    subscription_name_len: usize = 0,
+    subscription_value: [64]u8 = undefined,
+    subscription_value_len: usize = 0,
 
     fn action(
         userdata: ?*anyopaque,
@@ -753,6 +776,18 @@ const TestContext = struct {
                 @memcpy(self.input_failure_body[0..body.len], body);
                 self.input_failure_len = body.len;
                 self.input_failure_count += 1;
+            },
+            .subscription_changed => {
+                const change = value.value.subscription_change;
+                const name = change.name.slice() catch @panic("invalid subscription name");
+                const new_value = change.value.slice() catch @panic("invalid subscription value");
+                if (name.len > self.subscription_name.len) @panic("subscription name too long");
+                if (new_value.len > self.subscription_value.len) @panic("subscription value too long");
+                @memcpy(self.subscription_name[0..name.len], name);
+                self.subscription_name_len = name.len;
+                @memcpy(self.subscription_value[0..new_value.len], new_value);
+                self.subscription_value_len = new_value.len;
+                self.subscription_count += 1;
             },
         }
     }
@@ -850,6 +885,7 @@ test "tmux C client public ABI matches ghostty header" {
     try testing.expectEqual(@as(c_int, @intFromEnum(ActionTag.exit)), @as(c_int, c.GHOSTTY_TMUX_ACTION_EXIT));
     try testing.expectEqual(@as(c_int, @intFromEnum(ActionTag.command_complete)), @as(c_int, c.GHOSTTY_TMUX_ACTION_COMMAND_COMPLETE));
     try testing.expectEqual(@as(c_int, @intFromEnum(ActionTag.input_failed)), @as(c_int, c.GHOSTTY_TMUX_ACTION_INPUT_FAILED));
+    try testing.expectEqual(@as(c_int, @intFromEnum(ActionTag.subscription_changed)), @as(c_int, c.GHOSTTY_TMUX_ACTION_SUBSCRIPTION_CHANGED));
     try testing.expectEqual(@as(c_int, @intFromEnum(ExitReason.server)), @as(c_int, c.GHOSTTY_TMUX_EXIT_SERVER));
     try testing.expectEqual(@as(c_int, @intFromEnum(ExitReason.unsupported_version)), @as(c_int, c.GHOSTTY_TMUX_EXIT_UNSUPPORTED_VERSION));
     try testing.expectEqual(@as(c_int, @intFromEnum(ExitReason.client_failure)), @as(c_int, c.GHOSTTY_TMUX_EXIT_CLIENT_FAILURE));
@@ -869,6 +905,7 @@ test "tmux C client public ABI matches ghostty header" {
     try expectStructLayout(TopologyAction, c.ghostty_tmux_topology_action_s);
     try expectStructLayout(ExitAction, c.ghostty_tmux_exit_action_s);
     try expectStructLayout(PaneChange, c.ghostty_tmux_pane_change_s);
+    try expectStructLayout(SubscriptionChange, c.ghostty_tmux_subscription_changed_s);
     try expectUnionLayout(ActionValue, c.ghostty_tmux_action_u);
     try expectStructLayout(Action, c.ghostty_tmux_action_s);
     try expectStructLayout(Config, c.ghostty_tmux_client_config_s);
@@ -1222,6 +1259,26 @@ test "tmux C client pane input validation and action mapping" {
     try testing.expectEqualStrings(
         "pane input rejected",
         context.input_failure_body[0..context.input_failure_len],
+    );
+}
+
+test "tmux C client subscription changes" {
+    const testing = std.testing;
+    var context: TestContext = .{};
+    var client = try Client.init(testing.allocator, testConfig(&context));
+    defer client.deinit();
+    context.client = &client;
+
+    try openPaneTestClient(&client);
+    try feedTest(&client, "%subscription-changed voicemux-rev $42 - - - : 1733200000-42-1 : x\n");
+    try testing.expectEqual(1, context.subscription_count);
+    try testing.expectEqualStrings(
+        "voicemux-rev",
+        context.subscription_name[0..context.subscription_name_len],
+    );
+    try testing.expectEqualStrings(
+        "1733200000-42-1 : x",
+        context.subscription_value[0..context.subscription_value_len],
     );
 }
 
