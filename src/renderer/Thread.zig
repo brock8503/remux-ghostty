@@ -13,6 +13,7 @@ const apprt = @import("../apprt.zig");
 const configpkg = @import("../config.zig");
 const terminalpkg = @import("../terminal/main.zig");
 const BlockingQueue = @import("../datastruct/main.zig").BlockingQueue;
+const frame_signpost = @import("../remux/frame_signpost.zig");
 
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.renderer_thread);
@@ -603,17 +604,23 @@ fn renderCallback(
     t.flags.frame_requested = false;
     if (!t.flags.visible and !requested) return .disarm;
 
+    // Each surface renders on its own thread, so its intervals don't overlap.
+    const signpost_id = frame_signpost.forPointer(t);
+
     // Update our frame data
+    frame_signpost.begin("Update frame", signpost_id);
     t.renderer.updateFrame(
         t.state,
         t.flags.cursor_blink_visible,
     ) catch |err|
         log.warn("error rendering err={}", .{err});
+    frame_signpost.end("Update frame", signpost_id);
 
     // Draw. A requested frame draws now, even while hidden. A hidden
     // surface then releases the GPU resources the draw rebuilt, as hiding
     // it did; the layer keeps the published frame, whose surface the
     // present retained.
+    frame_signpost.begin("Draw frame", signpost_id);
     if (requested) {
         t.renderer.drawFrame(false) catch |err|
             log.warn("error drawing err={}", .{err});
@@ -623,6 +630,7 @@ fn renderCallback(
             t.renderer.releaseGpuResources();
         }
     } else t.drawFrame(false);
+    frame_signpost.end("Draw frame", signpost_id);
 
     // Schedule the next animation wake, if the renderer needs one.
     if (t.flags.visible) t.armAnimationTimer();

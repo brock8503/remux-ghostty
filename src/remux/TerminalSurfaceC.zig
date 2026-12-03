@@ -10,6 +10,7 @@ const input_mouse = @import("../input/mouse.zig");
 const renderer = @import("../renderer.zig");
 const RendererRuntime = @import("Runtime.zig");
 const TerminalSurface = @import("TerminalSurface.zig");
+const frame_signpost = @import("frame_signpost.zig");
 const SharedTerminal = @import("Shared.zig");
 const terminal = @import("../terminal/main.zig");
 
@@ -626,6 +627,9 @@ pub const CAPI = if (apprt.runtime == apprt.embedded) struct {
         const out = out_ptr orelse return .invalid_input;
         if (!validCellOffset(cell_offset)) return .invalid_input;
         const row_value = scrollRow(row) orelse return .invalid_input;
+        const signpost_id = frame_signpost.forPointer(value);
+        frame_signpost.begin("Scroll to position", signpost_id);
+        defer frame_signpost.end("Scroll to position", signpost_id);
         var state: TerminalSurface.InteractionState = undefined;
         value.core.scrollToPosition(
             row_value,

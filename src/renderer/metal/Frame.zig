@@ -12,6 +12,7 @@ const Target = @import("Target.zig");
 const RenderPass = @import("RenderPass.zig");
 
 const Health = @import("../../renderer.zig").Health;
+const frame_signpost = @import("../../remux/frame_signpost.zig");
 
 const log = std.log.scoped(.metal);
 
@@ -48,6 +49,7 @@ pub fn begin(
             .renderer = renderer,
             .target = target,
             .sync = false,
+            .signpost_id = .null,
         },
         &bufferCompleted,
     );
@@ -60,6 +62,8 @@ const CompletionBlock = objc.Block(struct {
     renderer: *Renderer,
     target: *Target,
     sync: bool,
+    /// Pairs the GPU interval's begin, at commit, with its end here.
+    signpost_id: frame_signpost.Id,
 }, .{
     objc.c.id, // MTLCommandBuffer
 }, void);
@@ -69,6 +73,7 @@ fn bufferCompleted(
     buffer_id: objc.c.id,
 ) callconv(.c) void {
     const buffer = objc.Object.fromId(buffer_id);
+    frame_signpost.end("GPU", block.signpost_id);
 
     // Get our command buffer status to pass back to the generic renderer.
     const status = buffer.getProperty(mtl.MTLCommandBufferStatus, "status");
@@ -106,6 +111,11 @@ pub inline fn renderPass(
 ///
 /// If `sync` is true, this will block until the frame is presented.
 pub inline fn complete(self: *Self, sync: bool) void {
+    // Frames overlap on the GPU, so each gets its own id. It is set
+    // before the block is copied into the completion handler.
+    self.block.signpost_id = frame_signpost.generate();
+    frame_signpost.begin("GPU", self.block.signpost_id);
+
     // If we don't need to complete synchronously,
     // we add our block as a completion handler.
     //

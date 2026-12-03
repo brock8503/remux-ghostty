@@ -9,6 +9,7 @@ const macos = @import("macos");
 
 const IOSurface = macos.iosurface.IOSurface;
 const frame_rows = @import("../../remux/frame_rows.zig");
+const frame_signpost = @import("../../remux/frame_signpost.zig");
 
 const log = std.log.scoped(.IOSurfaceLayer);
 
@@ -61,10 +62,16 @@ pub inline fn setSurface(self: *IOSurfaceLayer, surface: *IOSurface, rows: frame
     //       automatically retained when the block is copied, so we
     //       don't need to retain it ourselves like with the surface.
 
+    // The frame waits from here until the main queue sets the layer's
+    // contents, and the next frame can start waiting before it ends.
+    const signpost_id = frame_signpost.generate();
+    frame_signpost.begin("Main queue", signpost_id);
+
     var block = SetSurfaceBlock.init(.{
         .layer = self.layer.value,
         .surface = surface,
         .rows = rows,
+        .signpost_id = signpost_id,
     }, &setSurfaceCallback);
 
     // We check if we're on the main thread and run the block directly if so.
@@ -95,6 +102,7 @@ const SetSurfaceBlock = objc.Block(struct {
     layer: objc.c.id,
     surface: *IOSurface,
     rows: frame_rows.FrameRows,
+    signpost_id: frame_signpost.Id,
 }, .{}, void);
 
 fn setSurfaceCallback(
@@ -105,6 +113,7 @@ fn setSurfaceCallback(
 
     // See explanation of why we retain and release in `setSurface`.
     defer surface.release();
+    frame_signpost.end("Main queue", block.signpost_id);
 
     // We check to see if the surface is the appropriate size for
     // the layer, if it's not then we discard it. This is because
@@ -120,11 +129,13 @@ fn setSurfaceCallback(
             "setSurfaceCallback(): surface is wrong size for layer, discarding. surface = {d}x{d}, layer = {d}x{d}",
             .{ surface.getWidth(), surface.getHeight(), width, height },
         );
+        frame_signpost.event("Discard frame", block.signpost_id);
         return;
     }
 
     frame_rows.publish(layer, block.rows);
     layer.setProperty("contents", surface);
+    frame_signpost.event("Set contents", block.signpost_id);
 }
 
 pub const DisplayCallback = ?*align(8) const fn (?*anyopaque) void;
