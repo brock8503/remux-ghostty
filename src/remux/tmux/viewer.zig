@@ -582,6 +582,9 @@ pub const Viewer = struct {
         saved_primary_cursor: ?CursorPosition = null,
         utf8_carry: Utf8Carry = .{},
         passthrough: passthrough.Unwrapper = .{},
+        /// Recaptures that came while a passthrough was open, which the
+        /// pending capture has to carry on, for diagnostics.
+        recaptures_inside_passthrough: u32 = 0,
 
         /// The rest of an escape sequence whose pending capture was too
         /// large to keep. The program's output is read past it before the
@@ -3399,7 +3402,8 @@ pub const Viewer = struct {
         Pane.restoreCursor(t.screens.active, pane.cursor);
 
         pane.pending_remainder = null;
-        pane.passthrough = .{};
+        if (pane.passthrough.isInside()) pane.recaptures_inside_passthrough +|= 1;
+        pane.passthrough.reset();
         switch (reply) {
             .captured => |content| if (content.len > 0) {
                 const encoded = try self.alloc.dupe(u8, content);
@@ -8422,6 +8426,37 @@ test "kitty placement on a pane has a pixel size" {
     const px = placement.pixelSize(image, t);
     try testing.expectEqual(100, px.width);
     try testing.expectEqual(10, px.height);
+}
+
+test "a recapture in the middle of a passthrough kitty upload prints none of it" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    const pane = try testResizePane(&viewer, 1, 3, "");
+
+    // A chunk of a kitty upload starts, wrapped for passthrough.
+    testOutput(&viewer, 1, "\x1bPtmux;\x1b\x1b_Ga=T,f=24,s=1,v=1,m=1;AAAA");
+
+    const AcceptPause = struct {
+        pub fn submitPaneRefresh(_: @This(), _: []const []const u8) !void {}
+    };
+    try viewer.refreshPane(1, AcceptPause{});
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "%1;20;3;4;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;zsh;/tmp");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "SNAP");
+    // tmux's pending capture: the start of the sequence it hasn't finished parsing, still wrapped.
+    _ = testComplete(&viewer, "\x1bPtmux;\x1b\x1b_Ga=T,f=24,s=1,v=1,m=1;AAAA");
+    _ = testComplete(&viewer, "");
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+
+    // The rest of the chunk, then text after it. None of the upload's base64 may show as text.
+    testOutput(&viewer, 1, "BBBB\x1b\x1b\\\x1b\\ok");
+    const contents = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("SNAPok", contents);
 }
 
 test "a recaptured pane does not swallow output after an unterminated passthrough" {

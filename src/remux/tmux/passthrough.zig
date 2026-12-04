@@ -21,6 +21,49 @@ pub const Unwrapper = struct {
     state: State = .ground,
     /// How much of `prefix` has matched after an ESC in ground.
     matched: u8 = 0,
+    /// What the pane's passthroughs have done, for diagnostics.
+    stats: Stats = .{},
+
+    pub const Stats = struct {
+        /// Passthroughs started and ended.
+        begins: u32 = 0,
+        ends: u32 = 0,
+        /// A lone ESC inside a passthrough (another sequence's, not a doubled
+        /// one or the terminator): the inner sequence it lands in breaks, and
+        /// what follows can show as text.
+        foreign_escapes: u32 = 0,
+        /// Up to 32 bytes of output around the first foreign ESC: what broke
+        /// in, for diagnostics.
+        first_break: [32]u8 = undefined,
+        first_break_len: u8 = 0,
+
+        /// The bytes around the first foreign ESC.
+        pub fn firstBreak(self: *const Stats) []const u8 {
+            return self.first_break[0..self.first_break_len];
+        }
+
+        fn noteBreak(self: *Stats, data: []const u8, at: usize) void {
+            self.foreign_escapes +|= 1;
+            if (self.foreign_escapes != 1) return;
+            const start = at -| 16;
+            const end = @min(data.len, start + self.first_break.len);
+            @memcpy(self.first_break[0 .. end - start], data[start..end]);
+            self.first_break_len = @intCast(end - start);
+        }
+    };
+
+    /// Whether a passthrough is open: its data so far is unwrapped and the
+    /// rest is still to come.
+    pub fn isInside(self: *const Unwrapper) bool {
+        return self.state == .inner or self.state == .inner_esc;
+    }
+
+    /// Back to ground for a fresh start of the pane's output, keeping the
+    /// counts.
+    pub fn reset(self: *Unwrapper) void {
+        self.state = .ground;
+        self.matched = 0;
+    }
 
     const State = enum { ground, prefix, inner, inner_esc };
 
@@ -49,7 +92,10 @@ pub const Unwrapper = struct {
                     if (c == prefix[self.matched]) {
                         self.matched += 1;
                         i += 1;
-                        if (self.matched == prefix.len) self.state = .inner;
+                        if (self.matched == prefix.len) {
+                            self.state = .inner;
+                            self.stats.begins +|= 1;
+                        }
                     } else {
                         // Not a passthrough: give back what was held and
                         // read this byte again in ground.
@@ -75,9 +121,13 @@ pub const Unwrapper = struct {
                             emit(ctx, &.{esc});
                             self.state = .inner;
                         },
-                        '\\' => self.state = .ground,
+                        '\\' => {
+                            self.state = .ground;
+                            self.stats.ends +|= 1;
+                        },
                         else => {
                             // A lone ESC tmux would also pass on.
+                            self.stats.noteBreak(data, i - 1);
                             emit(ctx, &.{ esc, c });
                             self.state = .inner;
                         },
@@ -117,4 +167,26 @@ test "passthrough split at every byte" {
 test "other escapes pass through unchanged" {
     try expectUnwrap(&.{"\x1b[2J\x1bP1q#0\x1b\\\x1bPtmuX"}, "\x1b[2J\x1bP1q#0\x1b\\\x1bPtmuX");
     try expectUnwrap(&.{ "\x1bPtm", "x" }, "\x1bPtmx");
+}
+
+test "passthrough counts begins, ends and foreign escapes" {
+    var u: Unwrapper = .{};
+    var c: Collect = .{};
+    defer c.out.deinit(testing.allocator);
+    u.feed("\x1bPtmux;\x1b\x1b_Gx\x1b\x1b\\\x1b\\", &c, Collect.emit);
+    try testing.expectEqual(@as(u32, 1), u.stats.begins);
+    try testing.expectEqual(@as(u32, 1), u.stats.ends);
+    try testing.expectEqual(@as(u32, 0), u.stats.foreign_escapes);
+    try testing.expect(!u.isInside());
+
+    u.feed("\x1bPtmux;\x1b\x1b_Gab", &c, Collect.emit);
+    try testing.expect(u.isInside());
+    // Another program's sequence lands inside the open passthrough.
+    u.feed("\x1b[2K", &c, Collect.emit);
+    try testing.expectEqual(@as(u32, 1), u.stats.foreign_escapes);
+    try testing.expectEqualStrings("\x1b[2K", u.stats.firstBreak());
+
+    u.reset();
+    try testing.expect(!u.isInside());
+    try testing.expectEqual(@as(u32, 2), u.stats.begins);
 }
