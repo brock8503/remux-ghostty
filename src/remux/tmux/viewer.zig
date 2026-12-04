@@ -413,6 +413,23 @@ pub const Viewer = struct {
         value: []const u8,
     };
 
+    pub const HistoryTruncation = struct {
+        pane_id: usize,
+        /// The rows of history the dropped capture asked for.
+        requested_rows: usize,
+        /// The rows the next capture asks for.
+        kept_rows: usize,
+        /// The size of the dropped reply.
+        dropped_bytes: usize,
+    };
+
+    /// A reply that exceeded the control parser's limit: its start, and its
+    /// size.
+    pub const DroppedReply = struct {
+        head: []const u8,
+        bytes: usize,
+    };
+
     pub const PaneChange = struct {
         pane_id: usize,
 
@@ -455,6 +472,11 @@ pub const Viewer = struct {
         /// A format this client subscribed to with `refresh-client -B` has
         /// a new value. Both slices are borrowed until the next Viewer input.
         subscription_changed: SubscriptionChange,
+
+        /// A pane's history capture was too large to keep, so the pane is
+        /// captured again with fewer rows once it's live: the rows above
+        /// those are lost.
+        history_truncated: HistoryTruncation,
 
         pub fn format(self: Action, writer: *std.Io.Writer) !void {
             const T = Action;
@@ -515,7 +537,7 @@ pub const Viewer = struct {
 
         /// Tmux ran the command, but its reply exceeded the control parser's
         /// limit and was dropped, save its start.
-        too_large: []const u8,
+        too_large: DroppedReply,
     };
 
     pub const Input = union(enum) {
@@ -1382,7 +1404,7 @@ pub const Viewer = struct {
                 else if (block.is_error)
                     self.nextDirectCommandError()
                 else
-                    self.nextCommandCompletion(.{ .too_large = block.head }),
+                    self.nextCommandCompletion(.{ .too_large = .{ .head = block.head, .bytes = block.bytes } }),
                 else => self.nextCommandNotification(n),
             },
         };
@@ -2449,7 +2471,7 @@ pub const Viewer = struct {
 
             // A capture's reply depends on the pane's contents, so the pane
             // is captured again with less once it's live.
-            .too_large => switch (command) {
+            .too_large => |dropped| switch (command) {
                 .pane_history => |capture| {
                     if (self.panes.get(capture.id)) |pane| {
                         const rows = @min(
@@ -2458,6 +2480,15 @@ pub const Viewer = struct {
                         );
                         pane.history_line_limit = rows / 2;
                         pane.stale = true;
+
+                        var arena = self.action_arena.promote(self.alloc);
+                        defer self.action_arena = arena.state;
+                        try actions.append(arena.allocator(), .{ .history_truncated = .{
+                            .pane_id = capture.id,
+                            .requested_rows = rows,
+                            .kept_rows = rows / 2,
+                            .dropped_bytes = dropped.bytes,
+                        } });
                     }
                     return null;
                 },
@@ -2534,7 +2565,7 @@ pub const Viewer = struct {
 
             .pane_pending => |id| {
                 const reply: PendingReply = switch (completion) {
-                    .too_large => |head| droppedPendingReply(head),
+                    .too_large => |dropped| droppedPendingReply(dropped.head),
                     else => .{ .captured = content },
                 };
                 if (try self.receivedPanePending(id, reply)) {
@@ -5722,7 +5753,7 @@ test "hydration command errors do not become terminal content" {
     try testing.expectEqualStrings("", actual);
 }
 
-test "direct viewer history reply too large asks for half the rows tmux has" {
+test "direct viewer history reply too large asks for half the rows tmux has and says so" {
     var viewer = try Viewer.init(testing.io, testing.allocator, .{
         .history_line_limit = 2_000,
     });
@@ -5755,8 +5786,15 @@ test "direct viewer history reply too large asks for half the rows tmux has" {
         .meta = testClientBlock("").meta,
         .is_error = false,
         .head = "\\033[38;2;0;0;0",
+        .bytes = 1_800_000,
     } } });
-    try testing.expectEqual(0, actions.len);
+    try testing.expectEqual(1, actions.len);
+    try testing.expectEqual(Viewer.HistoryTruncation{
+        .pane_id = 1,
+        .requested_rows = 7,
+        .kept_rows = 3,
+        .dropped_bytes = 1_800_000,
+    }, actions[0].history_truncated);
     try testing.expectEqual(State.command_queue, viewer.state);
     try testing.expectEqual(3, pane.history_line_limit.?);
     try testing.expect(pane.stale);
@@ -7734,7 +7772,7 @@ fn testDetourFallback(version: []const u8, fallback: TestDetourFallback) !void {
     };
     const screen: Viewer.CommandCompletion = switch (fallback) {
         .capture_failed => .failure,
-        .capture_too_large => .{ .too_large = "\x1b[31mCAPTURED" },
+        .capture_too_large => .{ .too_large = .{ .head = "\x1b[31mCAPTURED", .bytes = 2 * 1024 * 1024 } },
         else => .{ .success = "CAPTURED" },
     };
     const actions = testCompleteResize(&viewer, before, after, &.{screen});

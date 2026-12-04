@@ -52,6 +52,7 @@ pub const ActionTag = enum(c_int) {
     command_complete,
     input_failed,
     subscription_changed,
+    history_truncated,
 };
 
 pub const ExitReason = enum(c_int) {
@@ -130,6 +131,13 @@ pub const SubscriptionChange = extern struct {
     value: Bytes,
 };
 
+pub const HistoryTruncation = extern struct {
+    pane_id: u64,
+    requested_rows: u64,
+    kept_rows: u64,
+    dropped_bytes: u64,
+};
+
 pub const PaneChange = extern struct {
     pane_id: u64,
     render_hold: bool,
@@ -143,6 +151,7 @@ pub const ActionValue = extern union {
     command: CommandCompletion,
     input_failure: Bytes,
     subscription_change: SubscriptionChange,
+    history_truncation: HistoryTruncation,
 };
 
 pub const Action = extern struct {
@@ -267,6 +276,19 @@ pub const Client = struct {
                         .pane_id = @intCast(change.pane_id),
                         .render_hold = change.render_hold,
                         .render_hold_generation = change.render_hold_generation,
+                    } },
+                };
+                self.emit(&value);
+            },
+
+            .history_truncated => |truncation| {
+                var value: Action = .{
+                    .tag = .history_truncated,
+                    .value = .{ .history_truncation = .{
+                        .pane_id = @intCast(truncation.pane_id),
+                        .requested_rows = @intCast(truncation.requested_rows),
+                        .kept_rows = @intCast(truncation.kept_rows),
+                        .dropped_bytes = @intCast(truncation.dropped_bytes),
                     } },
                 };
                 self.emit(&value);
@@ -692,6 +714,8 @@ const TestContext = struct {
     input_failure_body: [128]u8 = undefined,
     input_failure_len: usize = 0,
     subscription_count: usize = 0,
+    history_truncation: HistoryTruncation = undefined,
+    history_truncation_count: usize = 0,
     subscription_name: [64]u8 = undefined,
     subscription_name_len: usize = 0,
     subscription_value: [64]u8 = undefined,
@@ -788,6 +812,10 @@ const TestContext = struct {
                 @memcpy(self.subscription_value[0..new_value.len], new_value);
                 self.subscription_value_len = new_value.len;
                 self.subscription_count += 1;
+            },
+            .history_truncated => {
+                self.history_truncation = value.value.history_truncation;
+                self.history_truncation_count += 1;
             },
         }
     }
@@ -886,6 +914,7 @@ test "tmux C client public ABI matches ghostty header" {
     try testing.expectEqual(@as(c_int, @intFromEnum(ActionTag.command_complete)), @as(c_int, c.GHOSTTY_TMUX_ACTION_COMMAND_COMPLETE));
     try testing.expectEqual(@as(c_int, @intFromEnum(ActionTag.input_failed)), @as(c_int, c.GHOSTTY_TMUX_ACTION_INPUT_FAILED));
     try testing.expectEqual(@as(c_int, @intFromEnum(ActionTag.subscription_changed)), @as(c_int, c.GHOSTTY_TMUX_ACTION_SUBSCRIPTION_CHANGED));
+    try testing.expectEqual(@as(c_int, @intFromEnum(ActionTag.history_truncated)), @as(c_int, c.GHOSTTY_TMUX_ACTION_HISTORY_TRUNCATED));
     try testing.expectEqual(@as(c_int, @intFromEnum(ExitReason.server)), @as(c_int, c.GHOSTTY_TMUX_EXIT_SERVER));
     try testing.expectEqual(@as(c_int, @intFromEnum(ExitReason.unsupported_version)), @as(c_int, c.GHOSTTY_TMUX_EXIT_UNSUPPORTED_VERSION));
     try testing.expectEqual(@as(c_int, @intFromEnum(ExitReason.client_failure)), @as(c_int, c.GHOSTTY_TMUX_EXIT_CLIENT_FAILURE));
@@ -906,6 +935,7 @@ test "tmux C client public ABI matches ghostty header" {
     try expectStructLayout(ExitAction, c.ghostty_tmux_exit_action_s);
     try expectStructLayout(PaneChange, c.ghostty_tmux_pane_change_s);
     try expectStructLayout(SubscriptionChange, c.ghostty_tmux_subscription_changed_s);
+    try expectStructLayout(HistoryTruncation, c.ghostty_tmux_history_truncated_s);
     try expectUnionLayout(ActionValue, c.ghostty_tmux_action_u);
     try expectStructLayout(Action, c.ghostty_tmux_action_s);
     try expectStructLayout(Config, c.ghostty_tmux_client_config_s);

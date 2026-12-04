@@ -1322,6 +1322,7 @@ typedef enum {
   GHOSTTY_TMUX_ACTION_COMMAND_COMPLETE,
   GHOSTTY_TMUX_ACTION_INPUT_FAILED,
   GHOSTTY_TMUX_ACTION_SUBSCRIPTION_CHANGED,
+  GHOSTTY_TMUX_ACTION_HISTORY_TRUNCATED,
 } ghostty_tmux_action_tag_e;
 
 typedef enum {
@@ -1419,6 +1420,19 @@ typedef struct {
   ghostty_tmux_bytes_s value;
 } ghostty_tmux_subscription_changed_s;
 
+// A pane's history capture was too large for the control parser to keep, so
+// the pane is captured again with fewer rows once it's live; the rows above
+// those are lost.
+typedef struct {
+  uint64_t pane_id;
+  // The rows of history the dropped capture asked for.
+  uint64_t requested_rows;
+  // The rows the next capture asks for.
+  uint64_t kept_rows;
+  // The size of the dropped reply, in bytes as tmux sent them.
+  uint64_t dropped_bytes;
+} ghostty_tmux_history_truncated_s;
+
 typedef union {
   ghostty_tmux_exit_action_s exit;
   ghostty_tmux_topology_action_s topology;
@@ -1426,6 +1440,7 @@ typedef union {
   ghostty_tmux_command_completion_s command;
   ghostty_tmux_bytes_s input_failure;
   ghostty_tmux_subscription_changed_s subscription_change;
+  ghostty_tmux_history_truncated_s history_truncation;
 } ghostty_tmux_action_u;
 
 typedef struct {

@@ -39,6 +39,10 @@ pub const Parser = struct {
     block_head: [block_head_capacity]u8 = undefined,
     block_head_len: usize = 0,
 
+    /// How many bytes an overflowed block's data has had so far, its guard
+    /// lines aside. Valid only while `state` is `.block_overflow`.
+    block_overflow_bytes: usize = 0,
+
     /// The last notification was a `%subscription-changed`, so lines up to
     /// the next '%' are the rest of its value rather than broken framing.
     after_subscription: bool = false,
@@ -221,6 +225,7 @@ pub const Parser = struct {
         const head = written[0..@min(written.len, block_head_capacity)];
         @memcpy(self.block_head[0..head.len], head);
         self.block_head_len = head.len;
+        self.block_overflow_bytes = written.len;
 
         const line_start = if (std.mem.lastIndexOfScalar(
             u8,
@@ -237,6 +242,7 @@ pub const Parser = struct {
     /// Drop a byte of an overflowed block's data until the block's guard.
     fn putBlockOverflow(self: *Parser, byte: u8) Allocator.Error!?Notification {
         assert(self.state == .block_overflow);
+        self.block_overflow_bytes += 1;
         const line = self.buffer.written();
         if (byte != '\n') {
             // A longer line can't be the guard, so only its start is kept.
@@ -257,6 +263,8 @@ pub const Parser = struct {
             .meta = guard.meta,
             .is_error = guard.kind == .err,
             .head = self.block_head[0..self.block_head_len],
+            // The guard line and its newline were counted with the data.
+            .bytes = self.block_overflow_bytes -| (line.len + 1),
         } };
     }
 
@@ -971,6 +979,9 @@ pub const Notification = union(enum) {
         /// `Parser.block_head_capacity` bytes. Borrows parser storage until
         /// the next input byte.
         head: []const u8,
+
+        /// The size of the dropped data, in bytes as tmux sent them.
+        bytes: usize,
     };
 
     pub const Block = struct {
@@ -1127,6 +1138,8 @@ test "tmux block exceeding max_bytes is dropped up to its guard" {
     try testing.expect(n == .block_overflow);
     try testing.expect(!n.block_overflow.is_error);
     try testing.expectEqualStrings("a line longer th", n.block_overflow.head);
+    // Every byte of the dropped data, the guard-like payload line included.
+    try testing.expectEqual(@as(usize, 87), n.block_overflow.bytes);
     try testing.expectEqualDeep(
         Notification.Block.Meta{ .time = 1578922740, .number = 269, .flags = 1 },
         n.block_overflow.meta,
@@ -1155,6 +1168,7 @@ test "tmux block exceeding max_bytes within its guard keeps the guard" {
     const n = (try c.put('\n')).?;
     try testing.expect(n == .block_overflow);
     try testing.expect(n.block_overflow.is_error);
+    try testing.expectEqual(@as(usize, data.len), n.block_overflow.bytes);
 }
 
 test "tmux begin/end data" {

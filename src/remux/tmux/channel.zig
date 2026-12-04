@@ -24,6 +24,12 @@ pub const CommandSource = enum {
     best_effort,
 };
 
+/// A reply that exceeded the parser's limit: its start, and its size.
+pub const DroppedReply = struct {
+    head: []const u8,
+    bytes: usize,
+};
+
 pub const CommandFailure = union(enum) {
     /// Tmux executed the command and returned `%error`. The body is empty
     /// when it exceeded the parser's limit.
@@ -31,7 +37,7 @@ pub const CommandFailure = union(enum) {
 
     /// Tmux executed the command, but its reply exceeded the parser's limit
     /// and was dropped, save its start (`BlockOverflow.head`).
-    reply_too_large: []const u8,
+    reply_too_large: DroppedReply,
 
     /// Tmux skipped this command after an earlier member of the same
     /// semicolon-joined command group failed.
@@ -515,7 +521,10 @@ pub const Channel = struct {
                         handler.channelEvent(.{ .command_failed = .{
                             .token = pending.token,
                             .source = pending.source,
-                            .failure = .{ .reply_too_large = notification.block_overflow.head },
+                            .failure = .{ .reply_too_large = .{
+                                .head = notification.block_overflow.head,
+                                .bytes = notification.block_overflow.bytes,
+                            } },
                         } });
                         return;
                     };

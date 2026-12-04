@@ -111,6 +111,7 @@ pub const ControlClient = struct {
         windows: []const Viewer.Window,
         pane_changed: Viewer.PaneChange,
         subscription_changed: Viewer.SubscriptionChange,
+        history_truncated: Viewer.HistoryTruncation,
         command_complete: CommandCompletion,
         input_failed: []const u8,
     };
@@ -713,10 +714,10 @@ pub const ControlClient = struct {
                         ),
                         // The host gets no reply to use, so for it the
                         // command failed.
-                        .reply_too_large => |head| try self.handleCommandCompletion(
+                        .reply_too_large => |dropped| try self.handleCommandCompletion(
                             command.token,
                             command.source,
-                            .{ .too_large = head },
+                            .{ .too_large = .{ .head = dropped.head, .bytes = dropped.bytes } },
                             .{ .error_block = "reply too large" },
                         ),
                     },
@@ -769,6 +770,9 @@ pub const ControlClient = struct {
                     }),
                     .subscription_changed => |change| self.emitHost(.{
                         .subscription_changed = change,
+                    }),
+                    .history_truncated => |truncation| self.emitHost(.{
+                        .history_truncated = truncation,
                     }),
                 };
                 try self.sendPaneReplies();
@@ -844,6 +848,7 @@ const TestActions = struct {
         windows: usize,
         pane_changed: usize,
         subscription_changed,
+        history_truncated: usize,
         command_success: channel_pkg.CommandToken,
         command_error: channel_pkg.CommandToken,
         command_skipped: struct {
@@ -878,6 +883,7 @@ const TestActions = struct {
             .windows => |windows| .{ .windows = windows.len },
             .pane_changed => |change| .{ .pane_changed = change.pane_id },
             .subscription_changed => .subscription_changed,
+            .history_truncated => |truncation| .{ .history_truncated = truncation.pane_id },
             .command_complete => |completion| switch (completion.result) {
                 .success => .{ .command_success = completion.token },
                 .error_block => .{ .command_error = completion.token },
