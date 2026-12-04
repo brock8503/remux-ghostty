@@ -232,6 +232,18 @@ pub const ControlClient = struct {
     /// return false if that pane is unknown. The host calls this when a hold
     /// outlasts its timeout, then wakes the pane's renderer. Serialize this
     /// call with other ControlClient calls.
+    /// The pane's passthrough counts and the recaptures that came while one
+    /// was open; null if the pane isn't tracked.
+    pub fn passthroughStats(self: *ControlClient, pane_id: usize) ?PassthroughStats {
+        const pane = self.viewer.panes.get(pane_id) orelse return null;
+        return .{ .unwrapper = pane.passthrough.stats, .recaptures_inside = pane.recaptures_inside_passthrough };
+    }
+
+    pub const PassthroughStats = struct {
+        unwrapper: @import("passthrough.zig").Unwrapper.Stats,
+        recaptures_inside: u32,
+    };
+
     pub fn endRenderHold(self: *ControlClient, pane_id: usize) bool {
         const pane = self.viewer.panes.get(pane_id) orelse return false;
         pane.endRenderHold();

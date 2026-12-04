@@ -547,6 +547,37 @@ export fn ghostty_tmux_client_refresh_window_pane_metadata(
     return .ok;
 }
 
+pub const PanePassthroughStats = extern struct {
+    begins: u32,
+    ends: u32,
+    foreign_escapes: u32,
+    recaptures_inside: u32,
+    first_break: [32]u8,
+    first_break_len: u8,
+};
+
+export fn ghostty_tmux_client_pane_passthrough_stats(
+    client: ?*Client,
+    pane_id: u64,
+    out: ?*PanePassthroughStats,
+) Result {
+    const value = client orelse return .invalid_input;
+    const target = out orelse return .invalid_input;
+    const id = std.math.cast(usize, pane_id) orelse return .invalid_input;
+    const stats = value.control.passthroughStats(id) orelse return .pane_unknown;
+    const brk = stats.unwrapper.firstBreak();
+    target.* = .{
+        .begins = stats.unwrapper.begins,
+        .ends = stats.unwrapper.ends,
+        .foreign_escapes = stats.unwrapper.foreign_escapes,
+        .recaptures_inside = stats.recaptures_inside,
+        .first_break = [_]u8{0} ** 32,
+        .first_break_len = @intCast(brk.len),
+    };
+    @memcpy(target.first_break[0..brk.len], brk);
+    return .ok;
+}
+
 export fn ghostty_tmux_client_end_render_hold(
     client: ?*Client,
     pane_id: u64,
@@ -1473,6 +1504,13 @@ test "tmux C client pane refresh boundary" {
     try testing.expectEqual(Result.invalid_input, ghostty_tmux_client_end_render_hold(null, 0));
     try testing.expectEqual(Result.pane_unknown, ghostty_tmux_client_end_render_hold(&client, 99));
     try testing.expectEqual(Result.ok, ghostty_tmux_client_end_render_hold(&client, 0));
+    var stats: PanePassthroughStats = undefined;
+    try testing.expectEqual(Result.invalid_input, ghostty_tmux_client_pane_passthrough_stats(null, 0, &stats));
+    try testing.expectEqual(Result.invalid_input, ghostty_tmux_client_pane_passthrough_stats(&client, 0, null));
+    try testing.expectEqual(Result.pane_unknown, ghostty_tmux_client_pane_passthrough_stats(&client, 99, &stats));
+    try testing.expectEqual(Result.ok, ghostty_tmux_client_pane_passthrough_stats(&client, 0, &stats));
+    try testing.expectEqual(@as(u32, 0), stats.foreign_escapes);
+    try testing.expectEqual(@as(u8, 0), stats.first_break_len);
     try testing.expectEqual(2, context.topology_count);
     try testing.expectEqual(2, context.record_count);
     const record = context.records[1].value.pane;

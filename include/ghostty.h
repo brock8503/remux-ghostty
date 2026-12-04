@@ -1822,6 +1822,27 @@ GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_topology_visit(
     void*,
     ghostty_tmux_topology_visitor_cb);
 
+// What a pane's tmux passthroughs have done since it was tracked, for
+// diagnostics: passthroughs begun and ended, lone ESCs inside one (another
+// sequence breaking it, after which its data can show as text), recaptures
+// that came while one was open, and up to 32 bytes of output around the first
+// break.
+typedef struct {
+  uint32_t begins;
+  uint32_t ends;
+  uint32_t foreign_escapes;
+  uint32_t recaptures_inside;
+  uint8_t first_break[32];
+  uint8_t first_break_len;
+} ghostty_tmux_pane_passthrough_stats_s;
+
+// Fill `out` with the pane's passthrough counts. PANE_UNKNOWN means the pane
+// is not tracked.
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_pane_passthrough_stats(
+    ghostty_tmux_client_t client,
+    uint64_t pane_id,
+    ghostty_tmux_pane_passthrough_stats_s* out);
+
 // Ends a pane's render hold (see ghostty_tmux_pane_change_s), as a terminal's
 // process runtime does when a program doesn't reset synchronized output within
 // its timeout. Wake the pane's renderer afterwards. PANE_UNKNOWN means the pane
