@@ -244,6 +244,11 @@ pub const ControlClient = struct {
         recaptures_inside: u32,
     };
 
+    /// Takes the kitty uploads `from`'s panes kept (`Viewer.carryKittyImages`).
+    pub fn carryKittyImages(self: *ControlClient, from: *ControlClient) Allocator.Error!Viewer.KittyCarry {
+        return try self.viewer.carryKittyImages(&from.viewer);
+    }
+
     pub fn endRenderHold(self: *ControlClient, pane_id: usize) bool {
         const pane = self.viewer.panes.get(pane_id) orelse return false;
         pane.endRenderHold();

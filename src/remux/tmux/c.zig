@@ -578,6 +578,21 @@ export fn ghostty_tmux_client_pane_passthrough_stats(
     return .ok;
 }
 
+export fn ghostty_tmux_client_carry_kitty_images(
+    to: ?*Client,
+    from: ?*Client,
+    images_out: ?*u64,
+    bytes_out: ?*u64,
+) Result {
+    const target = to orelse return .invalid_input;
+    const source = from orelse return .invalid_input;
+    if (target == source) return .invalid_input;
+    const carried = target.control.carryKittyImages(&source.control) catch |err| return mapClientError(err);
+    if (images_out) |out| out.* = carried.images;
+    if (bytes_out) |out| out.* = carried.bytes;
+    return .ok;
+}
+
 export fn ghostty_tmux_client_end_render_hold(
     client: ?*Client,
     pane_id: u64,
@@ -1511,6 +1526,8 @@ test "tmux C client pane refresh boundary" {
     try testing.expectEqual(Result.ok, ghostty_tmux_client_pane_passthrough_stats(&client, 0, &stats));
     try testing.expectEqual(@as(u32, 0), stats.foreign_escapes);
     try testing.expectEqual(@as(u8, 0), stats.first_break_len);
+    try testing.expectEqual(Result.invalid_input, ghostty_tmux_client_carry_kitty_images(null, &client, null, null));
+    try testing.expectEqual(Result.invalid_input, ghostty_tmux_client_carry_kitty_images(&client, &client, null, null));
     try testing.expectEqual(2, context.topology_count);
     try testing.expectEqual(2, context.record_count);
     const record = context.records[1].value.pane;

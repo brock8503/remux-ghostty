@@ -74,6 +74,18 @@ pub const Unwrapper = struct {
         ctx: anytype,
         comptime emit: fn (@TypeOf(ctx), []const u8) void,
     ) void {
+        self.feedEnds(data, ctx, emit, null);
+    }
+
+    /// As `feed`, also calling `ended(ctx)` as each passthrough ends, after
+    /// the last of its bytes.
+    pub fn feedEnds(
+        self: *Unwrapper,
+        data: []const u8,
+        ctx: anytype,
+        comptime emit: fn (@TypeOf(ctx), []const u8) void,
+        comptime ended: ?fn (@TypeOf(ctx)) void,
+    ) void {
         var i: usize = 0;
         while (i < data.len) {
             switch (self.state) {
@@ -124,6 +136,7 @@ pub const Unwrapper = struct {
                         '\\' => {
                             self.state = .ground;
                             self.stats.ends +|= 1;
+                            if (ended) |f| f(ctx);
                         },
                         else => {
                             // A lone ESC tmux would also pass on.

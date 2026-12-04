@@ -14,6 +14,7 @@ const SharedTerminal = @import("../Shared.zig");
 const Terminal = @import("../../terminal/Terminal.zig");
 const TerminalStream = @import("../../terminal/stream_terminal.zig").Stream;
 const passthrough = @import("passthrough.zig");
+const kitty_cache = @import("kitty_cache.zig");
 
 /// The pixel size of one cell the surface gave `t`, kept across tmux's
 /// cell-only resizes so Kitty images keep their pixel geometry.
@@ -301,6 +302,10 @@ pub const Viewer = struct {
     /// The panes in the current session, mapped by pane ID.
     panes: PanesMap,
 
+    /// Kitty image uploads carried from a previous client's panes, by pane
+    /// id, until each pane hydrates and takes its own (`carryKittyImages`).
+    carried_kitty: std.AutoHashMapUnmanaged(usize, kitty_cache.Cache) = .empty,
+
     /// Incomplete UTF-8 prefixes received before their pane is discovered.
     untracked_utf8: std.AutoArrayHashMapUnmanaged(usize, Utf8Carry),
 
@@ -585,6 +590,13 @@ pub const Viewer = struct {
         /// Recaptures that came while a passthrough was open, which the
         /// pending capture has to carry on, for diagnostics.
         recaptures_inside_passthrough: u32 = 0,
+        /// The pane's kitty image uploads, sent to its terminal again after a
+        /// hydration erases them (`kitty_cache`).
+        kitty: kitty_cache.Cache = .{},
+        /// The unwrapped bytes of the passthrough open now, for `kitty`; none
+        /// past `passthrough_capture_limit`.
+        passthrough_bytes: std.ArrayList(u8) = .empty,
+        passthrough_overflowed: bool = false,
 
         /// The rest of an escape sequence whose pending capture was too
         /// large to keep. The program's output is read past it before the
@@ -794,10 +806,47 @@ pub const Viewer = struct {
 
         /// Parse the program's output with tmux passthrough unwrapped.
         fn parse(self: *Pane, data: []const u8) void {
-            self.passthrough.feed(data, self, emitParsed);
+            self.passthrough.feedEnds(data, self, emitParsed, passthroughEnded);
         }
 
         fn emitParsed(self: *Pane, bytes: []const u8) void {
+            if (self.passthrough.isInside() and !self.passthrough_overflowed) {
+                if (self.passthrough_bytes.items.len + bytes.len > passthrough_capture_limit) {
+                    self.passthrough_overflowed = true;
+                } else {
+                    self.passthrough_bytes.appendSlice(self.terminal_owner.terminal.gpa(), bytes) catch {
+                        self.passthrough_overflowed = true;
+                    };
+                }
+            }
+            self.stream.nextSlice(bytes);
+        }
+
+        /// A passthrough ended: a kitty command in it is kept for `kitty`.
+        fn passthroughEnded(self: *Pane) void {
+            defer {
+                self.passthrough_bytes.clearRetainingCapacity();
+                self.passthrough_overflowed = false;
+            }
+            if (self.passthrough_overflowed) return;
+            const command = self.passthrough_bytes.items;
+            if (!std.mem.startsWith(u8, command, "\x1b_G")) return;
+            self.kitty.note(self.terminal_owner.terminal.gpa(), command) catch |err| {
+                log.warn("kitty upload not kept for replay error={}", .{err});
+            };
+        }
+
+        /// The most of one passthrough kept for `kitty`; a kitty chunk is
+        /// 4 KiB of base64 at most.
+        const passthrough_capture_limit = 1024 * 1024;
+
+        /// Sends the kept kitty uploads to the terminal again, after a
+        /// hydration erased its images. The caller holds the terminal's lock.
+        fn replayKittyLocked(self: *Pane) void {
+            self.kitty.replay(self, sendParsed);
+        }
+
+        fn sendParsed(self: *Pane, bytes: []const u8) void {
             self.stream.nextSlice(bytes);
         }
 
@@ -877,6 +926,8 @@ pub const Viewer = struct {
             if (self.current_path.len > 0) alloc.free(self.current_path);
             self.replay.deinit(alloc);
             self.snapshot.deinit(alloc);
+            self.kitty.deinit(self.terminal_owner.terminal.gpa());
+            self.passthrough_bytes.deinit(self.terminal_owner.terminal.gpa());
             self.replies.deinit(self.terminal_owner.terminal.gpa());
             self.stream.deinit();
             self.predictor.deinit();
@@ -1005,6 +1056,11 @@ pub const Viewer = struct {
     }
 
     pub fn deinit(self: *Viewer) void {
+        {
+            var it = self.carried_kitty.valueIterator();
+            while (it.next()) |cache| cache.deinit(self.alloc);
+            self.carried_kitty.deinit(self.alloc);
+        }
         {
             for (self.windows.items) |*window| window.deinit(self.alloc);
             self.windows.deinit(self.alloc);
@@ -3381,6 +3437,30 @@ pub const Viewer = struct {
         stream.nextSlice(content);
     }
 
+    /// Takes the kitty image uploads `from`'s panes kept, for this viewer's panes of the same ids to send to their
+    /// terminals as they hydrate: a reconnect's new client gets the images the old one had. Both viewers allocate
+    /// with the same allocator.
+    pub fn carryKittyImages(self: *Viewer, from: *Viewer) Allocator.Error!KittyCarry {
+        var carried: KittyCarry = .{};
+        var it = from.panes.iterator();
+        while (it.next()) |entry| {
+            const pane = entry.value_ptr.*;
+            if (pane.kitty.count() == 0) continue;
+            carried.images += pane.kitty.count();
+            carried.bytes += pane.kitty.total;
+            const slot = try self.carried_kitty.getOrPut(self.alloc, entry.key_ptr.*);
+            if (!slot.found_existing) slot.value_ptr.* = .{};
+            try slot.value_ptr.adopt(self.alloc, &pane.kitty);
+        }
+        return carried;
+    }
+
+    /// What `carryKittyImages` took: the uploads and their bytes, across panes.
+    pub const KittyCarry = struct {
+        images: usize = 0,
+        bytes: usize = 0,
+    };
+
     fn receivedPanePending(
         self: *Viewer,
         id: usize,
@@ -3401,9 +3481,23 @@ pub const Viewer = struct {
         _ = try t.switchScreen(pane.active_screen);
         Pane.restoreCursor(t.screens.active, pane.cursor);
 
+        // Uploads a previous client's pane kept come back with it: a reconnect starts a new terminal, which never
+        // had them, and tmux keeps no passthrough data.
+        if (self.carried_kitty.fetchRemove(id)) |carried| {
+            var cache = carried.value;
+            pane.kitty.adopt(self.alloc, &cache) catch |err| {
+                log.warn("carried kitty uploads not kept error={}", .{err});
+            };
+            cache.deinit(self.alloc);
+        }
+        // The hydration may have erased the terminal's kitty images; its placeholder cells point at them again.
+        pane.replayKittyLocked();
+
         pane.pending_remainder = null;
         if (pane.passthrough.isInside()) pane.recaptures_inside_passthrough +|= 1;
         pane.passthrough.reset();
+        pane.passthrough_bytes.clearRetainingCapacity();
+        pane.passthrough_overflowed = false;
         switch (reply) {
             .captured => |content| if (content.len > 0) {
                 const encoded = try self.alloc.dupe(u8, content);
@@ -8426,6 +8520,81 @@ test "kitty placement on a pane has a pixel size" {
     const px = placement.pixelSize(image, t);
     try testing.expectEqual(100, px.width);
     try testing.expectEqual(10, px.height);
+}
+
+test "a recaptured pane keeps its kitty images" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    const pane = try testResizePane(&viewer, 1, 3, "");
+
+    // kitty-img's upload: a virtual placement through passthrough, then its placeholder cells.
+    testOutput(&viewer, 1, "\x1bPtmux;\x1b\x1b_Ga=T,U=1,i=7,q=2,f=24,s=1,v=1;AAAA\x1b\x1b\\\x1b\\");
+    const images = &pane.terminal_owner.terminal.screens.active.kitty_images;
+    try testing.expectEqual(@as(usize, 1), images.images.count());
+
+    // A recapture erases the screen, and with it the image.
+    const AcceptPause = struct {
+        pub fn submitPaneRefresh(_: @This(), _: []const []const u8) !void {}
+    };
+    try viewer.refreshPane(1, AcceptPause{});
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "%1;20;3;4;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;zsh;/tmp");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "SNAP");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+
+    // The image is back for the placeholder cells tmux's capture brings back.
+    const after = &pane.terminal_owner.terminal.screens.active.kitty_images;
+    try testing.expectEqual(@as(usize, 1), after.images.count());
+    try testing.expect(after.images.get(7) != null);
+    const contents = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("SNAP", contents);
+}
+
+test "a reconnect's new client brings back the kitty images the old one had" {
+    // The old client's pane got an image through passthrough.
+    var old = try Viewer.init(testing.io, testing.allocator, .{});
+    defer old.deinit();
+    old.state = .command_queue;
+    _ = try testResizePane(&old, 1, 3, "");
+    testOutput(&old, 1, "\x1bPtmux;\x1b\x1b_Ga=T,U=1,i=7,q=2,f=24,s=1,v=1;AAAA\x1b\x1b\\\x1b\\");
+
+    // The new client's pane starts with a terminal of its own, which never had it.
+    var new = try Viewer.init(testing.io, testing.allocator, .{});
+    defer new.deinit();
+    new.state = .command_queue;
+    new.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    const pane = try testResizePane(&new, 1, 3, "");
+    try testing.expectEqual(@as(usize, 0), pane.terminal_owner.terminal.screens.active.kitty_images.images.count());
+
+    const carried = try new.carryKittyImages(&old);
+    try testing.expectEqual(@as(usize, 1), carried.images);
+    try testing.expect(carried.bytes > 0);
+
+    // The pane hydrates; the image comes back for the placeholder cells tmux's capture brings back.
+    const AcceptPause = struct {
+        pub fn submitPaneRefresh(_: @This(), _: []const []const u8) !void {}
+    };
+    try new.refreshPane(1, AcceptPause{});
+    _ = testComplete(&new, "");
+    _ = testComplete(&new, "%1;20;3;4;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;zsh;/tmp");
+    _ = testComplete(&new, "");
+    _ = testComplete(&new, "");
+    _ = testComplete(&new, "SNAP");
+    _ = testComplete(&new, "");
+    _ = testComplete(&new, "");
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    const images = &pane.terminal_owner.terminal.screens.active.kitty_images;
+    try testing.expectEqual(@as(usize, 1), images.images.count());
+    try testing.expect(images.images.get(7) != null);
+    // Sent again quietly: nothing for the program to read.
+    try testing.expectEqual(@as(usize, 0), pane.replies.items.len);
 }
 
 test "a recapture in the middle of a passthrough kitty upload prints none of it" {

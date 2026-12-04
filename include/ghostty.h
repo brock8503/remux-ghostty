@@ -1843,6 +1843,18 @@ GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_pane_passthrough_stats(
     uint64_t pane_id,
     ghostty_tmux_pane_passthrough_stats_s* out);
 
+// Take the kitty image uploads `from`'s panes kept, for `to`'s panes of the
+// same ids to send to their terminals as they hydrate: after a reconnect, the
+// new client gets the images the old one had (tmux keeps no passthrough
+// data). Call it once the new client exists and before its panes hydrate;
+// `from` is left without them. `images_out` and `bytes_out`, when not NULL,
+// get how many uploads were taken and their size.
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_carry_kitty_images(
+    ghostty_tmux_client_t to,
+    ghostty_tmux_client_t from,
+    uint64_t* images_out,
+    uint64_t* bytes_out);
+
 // Ends a pane's render hold (see ghostty_tmux_pane_change_s), as a terminal's
 // process runtime does when a program doesn't reset synchronized output within
 // its timeout. Wake the pane's renderer afterwards. PANE_UNKNOWN means the pane
