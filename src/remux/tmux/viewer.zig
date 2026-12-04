@@ -3256,6 +3256,14 @@ pub const Viewer = struct {
         defer replay_state.restore(t);
         const screen: *Screen = t.screens.active;
 
+        // The history is written from the top of an empty screen. Written
+        // from where the cursor is (a recapture sets it from the pane's state
+        // first, often on the bottom row), every row above it would be pushed
+        // into the history ahead of tmux's: blank rows, or the screen's old
+        // lines shown again just above the replayed ones.
+        t.eraseDisplay(.complete, false);
+        t.setCursorPos(1, 1);
+
         // Get a VT stream from the terminal so we can send data as-is into
         // it. This will populate the active area too so it won't be exactly
         // correct but we'll get the active contents soon.
@@ -7178,6 +7186,45 @@ test "a recapture keeps the modes tmux doesn't report as the pane's output set t
     try testing.expect(modes.get(.bracketed_paste));
     try testing.expect(modes.get(.focus_event));
 }
+
+test "a recapture with the cursor low leaves tmux's history and screen and nothing between" {
+    // A pane recaptured with its cursor on the bottom row: the rows above
+    // the cursor must not be pushed into the history ahead of tmux's. tmux
+    // 3.1 has no pause, so the recapture's replies come straight back.
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.1");
+    var printed: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer printed.deinit();
+    for (0..30) |i| try printed.writer.print("old {d}\r\n", .{i});
+    const pane = try testResizePane(&viewer, 1, 10, printed.written());
+
+    // Twice: the first recapture leaves the cursor where the pane's state
+    // says, on the bottom row, for the second to start from.
+    for ([_][]const u8{ "h1\nh2\nh3", "h1\nh2\nh3\nh4" }) |captured_history| {
+        try viewer.refreshPane(1, TestAcceptRecapture{});
+        _ = testComplete(&viewer, "%1;20;10;0;9;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;4;0;9;;zsh;/tmp");
+        _ = testComplete(&viewer, captured_history);
+        _ = testComplete(&viewer, "");
+        _ = testComplete(&viewer, "");
+        _ = testComplete(&viewer, "");
+        try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    }
+
+    const screen = pane.terminal_owner.terminal.screens.active;
+    // tmux's four history rows and its ten-row screen, no blank rows between.
+    try testing.expectEqual(4 + 10, screen.pages.total_rows);
+    const history = try screen.dumpStringAlloc(testing.allocator, .{ .history = .{} });
+    defer testing.allocator.free(history);
+    try testing.expectEqualStrings("h1\nh2\nh3\nh4", history);
+}
+
+const TestAcceptRecapture = struct {
+    pub fn submitPaneRefresh(_: @This(), members: []const []const u8) !void {
+        try testing.expect(std.mem.startsWith(u8, members[0], "display-message -p -t %1 "));
+    }
+};
 
 const TestAcceptPause = struct {
     pub fn submitPaneRefresh(_: @This(), members: []const []const u8) !void {
