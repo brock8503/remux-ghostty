@@ -4039,6 +4039,9 @@ const Command = union(enum) {
     tmux_version,
 
     /// Have tmux pause panes the client falls behind on (`pause-after`).
+    /// The age is 10 s: tmux drops a paused pane's output, and a kitty
+    /// picture of a megabyte over a slow link can fall more than a couple
+    /// of seconds behind, which cut it and left only its placeholders.
     flow_control,
 
     /// Report the initial control-client grid before querying topology.
@@ -4213,7 +4216,7 @@ const Command = union(enum) {
                 .{comptime Format.tmux_version.comptimeFormat()},
             )),
 
-            .flow_control => try writer.writeAll("refresh-client -f pause-after=2"),
+            .flow_control => try writer.writeAll("refresh-client -f pause-after=10"),
 
             .client_size, .resize_client => |client_size| try writer.print(
                 "refresh-client -C {d}x{d}",
@@ -4598,7 +4601,7 @@ test "viewer sends pause-after on tmux 3.2" {
     defer sent.deinit(testing.allocator);
 
     try testStartupCommands(&viewer, "3.2a", &sent);
-    try testing.expect(std.mem.containsAtLeast(u8, sent.items, 1, "refresh-client -f pause-after=2"));
+    try testing.expect(std.mem.containsAtLeast(u8, sent.items, 1, "refresh-client -f pause-after=10"));
 }
 
 test "viewer omits pause-after on tmux 3.1" {
@@ -4918,7 +4921,7 @@ test "reattach clears pause state" {
     var sent: std.ArrayList(u8) = .empty;
     defer sent.deinit(testing.allocator);
     try testStartupCommands(&viewer, "3.5a", &sent);
-    try testing.expect(std.mem.containsAtLeast(u8, sent.items, 1, "refresh-client -f pause-after=2"));
+    try testing.expect(std.mem.containsAtLeast(u8, sent.items, 1, "refresh-client -f pause-after=10"));
     _ = testComplete(&viewer, "$1 @1 1 %1 20 10 9ede,20x10,0,0,1 9ede,20x10,0,0,1 a");
     _ = testComplete(&viewer, ""); // pause-after
     _ = testComplete(&viewer, testStateLine(1, 20, 10));
