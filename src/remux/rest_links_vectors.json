@@ -1,0 +1,27 @@
+{
+  "about": "Screens and the links on them: what the renderer colours at rest (ghostty fork, src/remux/rest_links.zig) and what a tap opens (VoiceMux, TerminalTapTarget) must both be exactly these. Each link is its printed text, joined over the rows it wraps onto, in reading order. The fork keeps a copy of this file; tools/check-rest-links-vectors compares them.",
+  "cases": [
+    {"name": "a path after a colon", "cols": 30, "rows": ["error:src/a.swift"], "links": ["src/a.swift"]},
+    {"name": "a path alone", "cols": 30, "rows": ["see src/main.swift for it"], "links": ["src/main.swift"]},
+    {"name": "a compiler location names the path", "cols": 40, "rows": ["src/main.swift:42:7: error: x"], "links": ["src/main.swift"]},
+    {"name": "an absolute path", "cols": 30, "rows": ["open /etc/hosts now"], "links": ["/etc/hosts"]},
+    {"name": "a sentence's end is not part of it", "cols": 30, "rows": ["edit README.md."], "links": ["README.md"]},
+    {"name": "quotes and brackets end it", "cols": 40, "rows": ["(\"docs/setup.md\") and [a/b/c]"], "links": ["docs/setup.md", "a/b/c"]},
+    {"name": "words that are not paths", "cols": 50, "rows": ["and/or 1/2 v1.2 e.g ... ~/x -rf ./ a/ /"], "links": []},
+    {"name": "a relative path needs a sign", "cols": 50, "rows": ["./build.sh ../up docs/README a/b Foo/Bar"], "links": ["./build.sh", "../up", "docs/README", "Foo/Bar"]},
+    {"name": "a bare name needs a real extension", "cols": 40, "rows": ["x.md ab.md .bashrc a.b.c 12.34"], "links": ["ab.md", "a.b.c"]},
+    {"name": "an address", "cols": 50, "rows": ["visit https://example.com/a?b=1#c today"], "links": ["https://example.com/a?b=1#c"]},
+    {"name": "an address's trailing punctuation", "cols": 50, "rows": ["(see https://example.com/x)."], "links": ["https://example.com/x"]},
+    {"name": "an address keeps its own brackets", "cols": 60, "rows": ["https://en.wikipedia.org/wiki/Foo_(bar) ok"], "links": ["https://en.wikipedia.org/wiki/Foo_(bar)"]},
+    {"name": "two addresses run together", "cols": 60, "rows": ["http://a.com/x,https://b.com/y"], "links": ["http://a.com/x", "https://b.com/y"]},
+    {"name": "an address with no host", "cols": 30, "rows": ["http:// and https://"], "links": []},
+    {"name": "a local address", "cols": 40, "rows": ["on http://localhost:3000/app"], "links": ["http://localhost:3000/app"]},
+    {"name": "a local address with no scheme, as dev servers print it", "cols": 70, "rows": ["Local: localhost:5173/ or 127.0.0.1:8080/app?x=1 (0.0.0.0:3000)."], "links": ["localhost:5173/", "127.0.0.1:8080/app?x=1", "0.0.0.0:3000"]},
+    {"name": "things that look like a host and port are not", "cols": 70, "rows": ["at 12:30 a:b localhost: localhost:x 127.0.0.1:99999"], "links": []},
+    {"name": "a wrapped local address", "cols": 20, "rows": ["  open  localhost:51", "  73/app"], "links": ["localhost:5173/app"]},
+    {"name": "a soft-wrapped address", "cols": 20, "rows": ["go https://example.c", "om/a/b/c done"], "links": ["https://example.com/a/b/c"]},
+    {"name": "an address Ink wrapped with an indent", "cols": 20, "rows": ["  https://example.co", "  m/docs/page ok"], "links": ["https://example.com/docs/page"]},
+    {"name": "a path Ink wrapped with an indent", "cols": 20, "rows": ["  see src/views/Prev", "  iewSheet.swift"], "links": ["src/views/PreviewSheet.swift"]},
+    {"name": "a row that ends early does not join", "cols": 20, "rows": ["see src/a/b.swift", "next.md is here"], "links": ["src/a/b.swift", "next.md"]}
+  ]
+}

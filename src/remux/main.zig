@@ -7,6 +7,7 @@ pub const TerminalSurface = @import("TerminalSurface.zig");
 pub const frame_rows = @import("frame_rows.zig");
 pub const link = @import("link.zig");
 pub const predict = @import("predict.zig");
+pub const rest_links = @import("rest_links.zig");
 pub const terminal_config = @import("terminal_config.zig");
 pub const tmux = @import("tmux.zig");
 
