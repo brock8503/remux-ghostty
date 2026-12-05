@@ -14,6 +14,7 @@ const configpkg = @import("../config.zig");
 const terminalpkg = @import("../terminal/main.zig");
 const BlockingQueue = @import("../datastruct/main.zig").BlockingQueue;
 const frame_signpost = @import("../remux/frame_signpost.zig");
+const frame_pacer = @import("frame_pacer.zig");
 
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.renderer_thread);
@@ -49,6 +50,18 @@ stop_c: xev.Completion = .{},
 render_h: xev.Timer,
 render_c: xev.Completion = .{},
 render_c_cancel: xev.Completion = .{},
+
+/// The timer that renders a wakeup deferred by the minimum frame interval.
+coalesce_h: xev.Timer,
+coalesce_c: xev.Completion = .{},
+
+/// Minimum milliseconds between renders started by wakeups. Zero renders on
+/// every wakeup. The embedder sets it before the thread starts; remux
+/// surfaces streaming tmux output use it to cap frame updates during a burst.
+min_frame_interval_ms: u32 = 0,
+
+/// When the last wakeup or coalesced render ran, on the loop's clock.
+last_wakeup_render_ms: ?i64 = null,
 
 /// The kind of work the currently scheduled animation wake needs,
 /// stored when the timer is armed.
@@ -141,6 +154,10 @@ pub fn init(
     var render_h = try xev.Timer.init();
     errdefer render_h.deinit();
 
+    // Renders a wakeup that came inside the minimum frame interval.
+    var coalesce_h = try xev.Timer.init();
+    errdefer coalesce_h.deinit();
+
     // Draw now async, see comments.
     var draw_now = try xev.Async.init();
     errdefer draw_now.deinit();
@@ -160,6 +177,7 @@ pub fn init(
         .wakeup = wakeup_h,
         .stop = stop_h,
         .render_h = render_h,
+        .coalesce_h = coalesce_h,
         .draw_now = draw_now,
         .cursor_h = cursor_timer,
         .surface = surface,
@@ -183,6 +201,7 @@ pub fn deinit(self: *Thread) void {
     self.stop.deinit();
     self.wakeup.deinit();
     self.render_h.deinit();
+    self.coalesce_h.deinit();
     self.draw_now.deinit();
     self.cursor_h.deinit();
     if (comptime terminalpkg.compression_enabled)
@@ -521,31 +540,50 @@ fn wakeupCallback(
             log.err("error rescheduling mailbox drain err={}", .{notify_err});
     };
 
-    // Render immediately
-    _ = renderCallback(t, undefined, undefined, {});
+    // Render now, or once the minimum frame interval since the last render
+    // has passed; a render already pending covers this wakeup too.
+    switch (frame_pacer.decide(
+        t.loop.now(),
+        t.last_wakeup_render_ms,
+        t.min_frame_interval_ms,
+        t.coalesce_c.state() == .active,
+    )) {
+        .now => {
+            t.last_wakeup_render_ms = t.loop.now();
+            _ = renderCallback(t, undefined, undefined, {});
+        },
+        .after_ms => |delay| t.coalesce_h.run(
+            &t.loop,
+            &t.coalesce_c,
+            delay,
+            Thread,
+            t,
+            coalescedRenderCallback,
+        ),
+        .pending => {},
+    }
 
     // PageList mutations maintain their own compression dirty state. Checking
     // it here covers output, resize, and viewport scrolling uniformly.
     t.compression.wake(t);
 
-    // The below is not used anymore but if we ever want to introduce
-    // a configuration to introduce a delay to coalesce renders, we can
-    // use this.
-    //
-    // // If the timer is already active then we don't have to do anything.
-    // if (t.render_c.state() == .active) return .rearm;
-    //
-    // // Timer is not active, let's start it
-    // t.render_h.run(
-    //     &t.loop,
-    //     &t.render_c,
-    //     10,
-    //     Thread,
-    //     t,
-    //     renderCallback,
-    // );
-
     return .rearm;
+}
+
+/// Renders the wakeups the minimum frame interval deferred.
+fn coalescedRenderCallback(
+    self_: ?*Thread,
+    loop: *xev.Loop,
+    c: *xev.Completion,
+    r: xev.Timer.RunError!void,
+) xev.CallbackAction {
+    const t = self_ orelse return .disarm;
+    _ = r catch |err| switch (err) {
+        error.Canceled => return .disarm,
+        else => unreachable,
+    };
+    t.last_wakeup_render_ms = t.loop.now();
+    return renderCallback(t, loop, c, {});
 }
 
 fn drawNowCallback(

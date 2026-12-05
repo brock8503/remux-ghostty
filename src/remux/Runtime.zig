@@ -12,6 +12,9 @@ const terminal = @import("../terminal/main.zig");
 
 const log = std.log.scoped(.renderer_runtime);
 
+/// Minimum milliseconds between renders started by terminal changes.
+pub const remux_min_frame_interval_ms: u32 = 8;
+
 alloc: std.mem.Allocator,
 font_grid_set: *font.SharedGridSet,
 font_grid_key: font.SharedGridSet.Key,
@@ -134,6 +137,10 @@ pub fn init(self: *Runtime, opts: Options) !font.Metrics {
     errdefer self.thread.deinit();
     self.thread.flags.visible = opts.visible;
     self.thread.flags.focused = opts.focused;
+    // tmux sends one %output per line while a pane reprints its history, and
+    // each wakes the renderer: cap those frame updates at one per 8 ms. A
+    // wakeup after a quiet 8 ms still renders at once.
+    self.thread.min_frame_interval_ms = remux_min_frame_interval_ms;
 
     self.font_grid_set = prepared.font_grid_set;
     self.font_grid_key = prepared.font_grid_key;

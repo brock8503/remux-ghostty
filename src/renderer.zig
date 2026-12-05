@@ -62,6 +62,7 @@ test {
     _ = Renderer;
 
     _ = cursor;
+    _ = @import("renderer/frame_pacer.zig");
     _ = message;
     _ = shadertoy;
     _ = size;
