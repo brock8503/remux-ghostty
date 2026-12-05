@@ -3071,6 +3071,32 @@ pub const Viewer = struct {
         return metadata_changed;
     }
 
+    /// Clear what a recapture replaces, before its replies are applied to
+    /// the pane's locked terminal.
+    fn clearForRecapture(pane: *Pane, t: *Terminal) void {
+        // Replace only content that the snapshots reconstruct. A DEC
+        // RIS/fullReset would also discard live protocol state that
+        // tmux does not expose, including charset and Kitty keyboard
+        // state. Title, pwd, colors, palette, and terminal modes stay
+        // intact until the pane-state fields overwrite the subset tmux
+        // reports.
+        const active_key = t.screens.active_key;
+        for ([_]ScreenSet.Key{ .primary, .alternate }) |key| {
+            const screen = t.screens.get(key) orelse continue;
+            t.screens.switchTo(key);
+            t.eraseDisplay(.scroll_complete, false);
+            screen.eraseHistory(null);
+            screen.clearSelection();
+        }
+        t.screens.switchTo(active_key);
+
+        // Snapshot replay starts at a fresh protocol boundary. The
+        // canonical Terminal and SharedTerminal identities remain
+        // unchanged; only the private parser state is replaced.
+        pane.stream.deinit();
+        pane.stream = Pane.terminalStream(t);
+    }
+
     /// Apply a pane's tmux state to its locked terminal.
     fn hydratePaneState(
         self: *Viewer,
@@ -3091,28 +3117,8 @@ pub const Viewer = struct {
         pane.layout_rows = rows;
 
         if (pane.phase == .refreshing) {
-            // Replace only content that the snapshots reconstruct. A DEC
-            // RIS/fullReset would also discard live protocol state that
-            // tmux does not expose, including charset and Kitty keyboard
-            // state. Title, pwd, colors, palette, and terminal modes stay
-            // intact until the pane-state fields below overwrite the
-            // subset tmux reports.
-            const active_key = t.screens.active_key;
-            for ([_]ScreenSet.Key{ .primary, .alternate }) |key| {
-                const screen = t.screens.get(key) orelse continue;
-                t.screens.switchTo(key);
-                t.eraseDisplay(.scroll_complete, false);
-                screen.eraseHistory(null);
-                screen.clearSelection();
-            }
-            t.screens.switchTo(active_key);
+            clearForRecapture(pane, t);
             try t.resize(self.alloc, .{ .cols = cols, .rows = rows, .cell_size_px = keptCellSize(t) });
-
-            // Snapshot replay starts at a fresh protocol boundary. The
-            // canonical Terminal and SharedTerminal identities remain
-            // unchanged; only the private parser state is replaced.
-            pane.stream.deinit();
-            pane.stream = Pane.terminalStream(t);
         } else if (t.cols != cols or t.rows != rows) {
             try t.resize(self.alloc, .{ .cols = cols, .rows = rows, .cell_size_px = keptCellSize(t) });
         }
@@ -3552,6 +3558,12 @@ pub const Viewer = struct {
                 return err;
             };
             try self.hydratePaneState(pane, t, data);
+        } else {
+            // tmux answers the state query of every recapture. Without its
+            // answer the pane keeps its size and cursor, but what it showed
+            // still goes: replayed over, the history would show twice.
+            log.warn("a recapture had no pane state; clearing the pane anyway", .{});
+            clearForRecapture(pane, t);
         }
         if (parts.get(.history)) |content| try hydratePaneHistory(pane, t, content);
         if (parts.get(.saved_visible)) |content| try hydratePaneSavedVisible(pane, t, content);
@@ -7297,6 +7309,36 @@ test "paused recapture replays output that postdates the snapshot" {
     const contents = try pane.terminal_owner.terminal.plainString(testing.allocator);
     defer testing.allocator.free(contents);
     try testing.expectEqualStrings("SNAPLATE", contents);
+}
+
+test "a recapture whose pane state never came replaces the old history rather than adding to it" {
+    // tmux answers the state query of every recapture; a server that
+    // doesn't (an error reply, or none) must not leave the pane's old
+    // lines under the replayed ones, which would show the history twice.
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    const pane = try testResizePane(&viewer, 1, 3, "old1\r\nold2\r\nold3\r\nold4\r\nold5");
+    pane.has_history = true;
+
+    try viewer.refreshPane(1, TestAcceptPause{});
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, ""); // no pane state
+    _ = testComplete(&viewer, "new1\nnew2\n");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "new3\nnew4\nnew5");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    const screen = pane.terminal_owner.terminal.screens.active;
+    const history = try screen.dumpStringAlloc(testing.allocator, .{ .history = .{} });
+    defer testing.allocator.free(history);
+    try testing.expectEqualStrings("new1\nnew2", history);
+    const shown = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(shown);
+    try testing.expectEqualStrings("new3\nnew4\nnew5", shown);
 }
 
 test "a recapture keeps the modes tmux doesn't report as the pane's output set them" {
