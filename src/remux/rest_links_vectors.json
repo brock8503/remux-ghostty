@@ -5,9 +5,10 @@
     {"name": "a path alone", "cols": 30, "rows": ["see src/main.swift for it"], "links": ["src/main.swift"]},
     {"name": "a compiler location names the path", "cols": 40, "rows": ["src/main.swift:42:7: error: x"], "links": ["src/main.swift"]},
     {"name": "an absolute path", "cols": 30, "rows": ["open /etc/hosts now"], "links": ["/etc/hosts"]},
+    {"name": "a path in the home directory", "cols": 40, "rows": ["open ~/notes/todo.md or ~/bin/kitty-img"], "links": ["~/notes/todo.md", "~/bin/kitty-img"]},
     {"name": "a sentence's end is not part of it", "cols": 30, "rows": ["edit README.md."], "links": ["README.md"]},
     {"name": "quotes and brackets end it", "cols": 40, "rows": ["(\"docs/setup.md\") and [a/b/c]"], "links": ["docs/setup.md", "a/b/c"]},
-    {"name": "words that are not paths", "cols": 50, "rows": ["and/or 1/2 v1.2 e.g ... ~/x -rf ./ a/ /"], "links": []},
+    {"name": "words that are not paths", "cols": 50, "rows": ["and/or 1/2 v1.2 e.g ... ~ ~/ ~me/x -rf ./ a/ /"], "links": []},
     {"name": "a relative path needs a sign", "cols": 50, "rows": ["./build.sh ../up docs/README a/b Foo/Bar"], "links": ["./build.sh", "../up", "docs/README", "Foo/Bar"]},
     {"name": "a bare name needs a real extension", "cols": 40, "rows": ["x.md ab.md .bashrc a.b.c 12.34"], "links": ["ab.md", "a.b.c"]},
     {"name": "an address", "cols": 50, "rows": ["visit https://example.com/a?b=1#c today"], "links": ["https://example.com/a?b=1#c"]},
@@ -22,6 +23,7 @@
     {"name": "a soft-wrapped address", "cols": 20, "rows": ["go https://example.c", "om/a/b/c done"], "links": ["https://example.com/a/b/c"]},
     {"name": "an address Ink wrapped with an indent", "cols": 20, "rows": ["  https://example.co", "  m/docs/page ok"], "links": ["https://example.com/docs/page"]},
     {"name": "a path Ink wrapped with an indent", "cols": 20, "rows": ["  see src/views/Prev", "  iewSheet.swift"], "links": ["src/views/PreviewSheet.swift"]},
+    {"name": "a home path Ink wrapped, ending a sentence", "cols": 37, "rows": ["  agent. The mock is at", "  ~/Development/scratch/voicemux-mock", "  s/window-agent-dot/mock.png."], "links": ["~/Development/scratch/voicemux-mocks/window-agent-dot/mock.png"]},
     {"name": "a row that ends early does not join", "cols": 20, "rows": ["see src/a/b.swift", "next.md is here"], "links": ["src/a/b.swift", "next.md"]}
   ]
 }

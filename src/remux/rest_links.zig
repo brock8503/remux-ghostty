@@ -296,6 +296,8 @@ fn isLetter(c: u21) bool {
 
 /// Whether a word reads as a file path: the app's `looksLikePath`.
 pub fn looksLikePath(path: []const u21) bool {
+    // `~/` names the user's home; `~user` and a bare `~` aren't links.
+    if (path.len >= 2 and path[0] == '~' and path[1] == '/') return looksLikePath(path[1..]);
     if (path.len == 0 or path[0] == '~' or path[0] == '-') return false;
     if (std.mem.indexOfScalar(u21, path, ':') != null) return false;
     const last = path[path.len - 1];
