@@ -20,6 +20,7 @@ const rowNeverExtendBg = @import("row.zig").neverExtendBg;
 const Overlay = @import("Overlay.zig");
 const remux_frame_rows = @import("../remux/frame_rows.zig");
 const remux_predict = @import("../remux/predict.zig");
+const rest_links = @import("../remux/rest_links.zig");
 const imagepkg = @import("image.zig");
 const ImageState = imagepkg.State;
 const shadertoy = @import("shadertoy.zig");
@@ -317,6 +318,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         search_matches: ?renderer.Message.SearchMatches,
         search_selected_match: ?renderer.Message.SearchMatch,
         search_matches_dirty: bool,
+
+        /// The cells of the links coloured at rest this frame (viewport
+        /// coordinates), set only while the cells are rebuilt.
+        remux_rest_links: terminal.RenderState.CellSet = .empty,
+
+        /// The viewport rows of each link at rest that spans rows, last
+        /// frame: a change to one row redraws them all.
+        remux_rest_link_rows: std.ArrayList([2]usize) = .empty,
 
         /// The current set of cells to render. This is rebuilt on every frame
         /// but we keep this around so that we don't reallocate. Each set of
@@ -773,6 +782,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             foreground: terminal.color.RGB,
             selection_background: ?configpkg.Config.TerminalColor,
             selection_foreground: ?configpkg.Config.TerminalColor,
+            remux_links_at_rest: bool,
             search_background: configpkg.Config.TerminalColor,
             search_foreground: configpkg.Config.TerminalColor,
             search_selected_background: configpkg.Config.TerminalColor,
@@ -851,6 +861,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                     .selection_background = config.@"selection-background",
                     .selection_foreground = config.@"selection-foreground",
+                    .remux_links_at_rest = config.@"remux-links-at-rest",
                     .search_background = config.@"search-background",
                     .search_foreground = config.@"search-foreground",
                     .search_selected_background = config.@"search-selected-background",
@@ -1016,6 +1027,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // shaders. Those are freed with `releaseGpuResources`.
 
             if (self.overlay) |*overlay| overlay.deinit(self.alloc);
+            self.remux_rest_link_rows.deinit(self.alloc);
             self.terminal_state.deinit(self.alloc);
             if (self.search_selected_match) |*m| m.arena.deinit();
             if (self.search_matches) |*m| m.arena.deinit();
@@ -1822,6 +1834,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             ) catch |err| {
                 log.warn("error searching for regex links err={}", .{err});
             };
+
+            if (self.config.remux_links_at_rest) self.findRestLinks(arena_alloc) catch |err| {
+                log.warn("error finding links at rest err={}", .{err});
+                self.remux_rest_links = .empty;
+            };
+            defer self.remux_rest_links = .empty;
 
             // Clear our highlight state and update.
             if (self.search_matches_dirty or self.terminal_state.dirty != .false) {
@@ -3220,6 +3238,62 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // });
         }
 
+        /// Find the links at rest on the viewport for this frame's cells,
+        /// and redraw every row of one that spans rows when any of them, now
+        /// or last frame, changed.
+        fn findRestLinks(self: *Self, arena: Allocator) !void {
+            const state = &self.terminal_state;
+            const row_slice = state.row_data.slice();
+            const vp_start = state.viewportStart();
+            const row_cells = row_slice.items(.cells)[vp_start..][0..state.rows];
+            const row_dirty = row_slice.items(.dirty)[vp_start..][0..state.rows];
+
+            const grid = try arena.alloc([]u21, state.rows);
+            for (grid, row_cells) |*row, *cells| {
+                row.* = try arena.alloc(u21, state.cols);
+                @memset(row.*, ' ');
+                const raws = cells.slice().items(.raw);
+                for (raws[0..@min(raws.len, state.cols)], 0..) |raw, x| {
+                    row.*[x] = if (raw.wide == .spacer_tail)
+                        rest_links.spacer
+                    else switch (raw.codepoint()) {
+                        0 => ' ',
+                        else => |c| c,
+                    };
+                }
+            }
+
+            const spans = try rest_links.find(arena, grid);
+            var set: terminal.RenderState.CellSet = .empty;
+            var wraps: std.ArrayList([2]usize) = .empty;
+            defer wraps.deinit(self.alloc);
+            for (spans) |span| {
+                var row = span.start.row;
+                var col = span.start.col;
+                while (true) {
+                    if (grid[row][col] != ' ') try set.put(arena, .{ .x = @intCast(col), .y = @intCast(row) }, {});
+                    if (row == span.end.row and col == span.end.col) break;
+                    col += 1;
+                    if (col == state.cols) {
+                        row += 1;
+                        col = 0;
+                    }
+                }
+                if (span.end.row > span.start.row) try wraps.append(self.alloc, .{ span.start.row, span.end.row });
+            }
+
+            for ([_][]const [2]usize{ wraps.items, self.remux_rest_link_rows.items }) |list| {
+                for (list) |rows| {
+                    if (rows[1] >= state.rows) continue;
+                    const changed = std.mem.indexOfScalar(bool, row_dirty[rows[0] .. rows[1] + 1], true) != null;
+                    if (changed) @memset(row_dirty[rows[0] .. rows[1] + 1], true);
+                }
+            }
+            self.remux_rest_link_rows.clearRetainingCapacity();
+            try self.remux_rest_link_rows.appendSlice(self.alloc, wraps.items);
+            self.remux_rest_links = set;
+        }
+
         fn rebuildRow(
             self: *Self,
             y: terminal.size.CellCountInt,
@@ -3405,11 +3479,20 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     cell,
                     &state.colors.palette,
                 );
-                const fg_style = style.fg(.{
-                    .default = state.colors.foreground,
-                    .palette = &state.colors.palette,
-                    .bold = self.config.bold_color,
-                });
+                const fg_style = fg_style: {
+                    // A link at rest, in text the program left uncoloured.
+                    if (style.fg_color == .none and y >= self.top_overscan_rows and
+                        self.remux_rest_links.contains(.{
+                            .x = @intCast(x),
+                            .y = @intCast(y - self.top_overscan_rows),
+                        }))
+                        break :fg_style state.colors.palette[6];
+                    break :fg_style style.fg(.{
+                        .default = state.colors.foreground,
+                        .palette = &state.colors.palette,
+                        .bold = self.config.bold_color,
+                    });
+                };
 
                 // The final background color for the cell.
                 const bg = switch (selected) {
