@@ -1600,20 +1600,7 @@ pub const Viewer = struct {
             .pause => |id| {
                 const pane = self.panes.get(id) orelse return &.{};
                 pane.flow_paused = true;
-                switch (pane.phase) {
-                    .live => {},
-                    // A recapture ends with a continue; initial hydration
-                    // doesn't, so the pane is recaptured once it's live.
-                    .initial_hydrating => {
-                        pane.stale = true;
-                        return &.{};
-                    },
-                    else => return &.{},
-                }
-                if (!self.staleIfShownLive(id)) {
-                    pane.stale = true;
-                    return &.{};
-                }
+                if (!self.fellBehind(id)) return &.{};
                 snapshot = true;
             },
             .@"continue" => |id| {
@@ -1625,19 +1612,7 @@ pub const Viewer = struct {
             // pause: a shown pane is recaptured now and a hidden one when
             // it's shown. A recapture already in flight covers it.
             .output_overflow => |overflow| {
-                const pane = self.panes.get(overflow.pane_id) orelse return &.{};
-                switch (pane.phase) {
-                    .live => {},
-                    .initial_hydrating => {
-                        pane.stale = true;
-                        return &.{};
-                    },
-                    else => return &.{},
-                }
-                if (!self.staleIfShownLive(overflow.pane_id)) {
-                    pane.stale = true;
-                    return &.{};
-                }
+                if (!self.fellBehind(overflow.pane_id)) return &.{};
                 snapshot = true;
             },
             .window_pane_changed => |info| return if (self.windowPaneChanged(
@@ -2210,6 +2185,28 @@ pub const Viewer = struct {
     /// `recaptureStaleShownPanes` recaptures it. False when it can't be
     /// recaptured now: it's hidden, already recapturing, or a resize is in
     /// flight.
+    /// The pane's mirror fell behind tmux (a pause, or a dropped output
+    /// line). True when it's shown and live, to be recaptured now. A hidden
+    /// pane is marked stale and recaptured when it's shown; a pane in its
+    /// initial hydration too, as that ends with no continue and the pane is
+    /// recaptured once it's live. A recapture already in flight covers it.
+    fn fellBehind(self: *Viewer, pane_id: usize) bool {
+        const pane = self.panes.get(pane_id) orelse return false;
+        switch (pane.phase) {
+            .live => {},
+            .initial_hydrating => {
+                pane.stale = true;
+                return false;
+            },
+            else => return false,
+        }
+        if (!self.staleIfShownLive(pane_id)) {
+            pane.stale = true;
+            return false;
+        }
+        return true;
+    }
+
     fn staleIfShownLive(self: *Viewer, pane_id: usize) bool {
         if (self.resize_inflight != null) return false;
         const pane = self.panes.get(pane_id) orelse return false;
@@ -4772,6 +4769,40 @@ test "overflowed output on a shown pane recaptures it" {
         .bytes = 10,
     } } }));
     try testing.expectEqual(queued, viewer.command_queue.len());
+}
+
+test "overflowed output during initial hydration marks the pane stale" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const shown = viewer.panes.get(1).?;
+    shown.phase = .initial_hydrating;
+
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .output_overflow = .{
+        .pane_id = 1,
+        .bytes = 10,
+    } } }).len);
+    try testing.expect(shown.stale);
+    try testing.expectEqual(Viewer.Pane.Phase.initial_hydrating, shown.phase);
+}
+
+test "overflowed output during a resize waits for the resize" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const shown = viewer.panes.get(1).?;
+    viewer.resize_inflight = .{ .arena = .init(testing.allocator) };
+    defer {
+        viewer.resize_inflight.?.deinit(testing.allocator);
+        viewer.resize_inflight = null;
+    }
+
+    try expectNoCommand(viewer.next(.{ .tmux = .{ .output_overflow = .{
+        .pane_id = 1,
+        .bytes = 10,
+    } } }));
+    try testing.expect(shown.stale);
+    try testing.expectEqual(Viewer.Pane.Phase.live, shown.phase);
 }
 
 test "overflowed output on a hidden pane recaptures it when shown" {

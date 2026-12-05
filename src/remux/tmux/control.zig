@@ -294,6 +294,9 @@ pub const Parser = struct {
         self.state = .idle;
         const head = self.notification_head[0..self.notification_head_len];
         const bytes = self.notification_overflow_bytes;
+        // A subscription's value may go on over more lines, which don't
+        // start with '%'; they are the rest of this one, as when it parses.
+        if (std.mem.startsWith(u8, head, "%subscription-changed ")) self.after_subscription = true;
         const name = notificationName(head);
         if (overflowedOutputPane(head)) |pane_id| {
             log.warn(
@@ -964,7 +967,8 @@ pub const Notification = union(enum) {
     output_overflow: struct {
         pane_id: usize,
 
-        /// The size of the dropped line, its newline aside.
+        /// The size of the dropped line, its final LF aside (a CR before
+        /// it counts).
         bytes: usize,
     },
 
@@ -1231,6 +1235,21 @@ test "tmux notification exceeding max_bytes is dropped up to its newline" {
     try testing.expect(!c.isBroken());
 }
 
+test "tmux subscription exceeding max_bytes drops its value's further lines" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var c: Parser = .{ .buffer = .init(alloc), .max_bytes = 32 };
+    defer c.deinit();
+    for ("%subscription-changed name $1 @1 1 %1 : " ++ "v" ** 100 ++ "\nmore of the value\n") |byte| {
+        try testing.expect(try c.put(byte) == null);
+    }
+    try testing.expect(!c.isBroken());
+    for ("%window-add @3") |byte| try testing.expect(try c.put(byte) == null);
+    const n = (try c.put('\n')).?;
+    try testing.expectEqual(@as(usize, 3), n.window_add.id);
+}
+
 test "tmux output exceeding max_bytes is reported for its pane" {
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -1262,6 +1281,7 @@ test "tmux extended output exceeding max_bytes is reported for its pane" {
     }
     const n = (try c.put('\n')).?;
     try testing.expectEqual(@as(usize, 7), n.output_overflow.pane_id);
+    try testing.expectEqual(("%extended-output %7 12 : " ++ "y" ** 500 ++ "\r").len, n.output_overflow.bytes);
 }
 
 test "tmux output header cut by max_bytes still names its pane" {

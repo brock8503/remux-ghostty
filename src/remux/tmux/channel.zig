@@ -776,6 +776,7 @@ test "tmux channel output line too large keeps the channel running" {
         &events,
     );
 
+    try testing.expectEqual(4, events.items.items.len);
     try testing.expectEqual(
         std.meta.Tag(control.Notification).output_overflow,
         events.items.items[1].notification,
