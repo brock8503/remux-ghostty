@@ -758,6 +758,36 @@ test "tmux channel error too large still skips its group" {
     try testing.expectEqual(0, channel.pendingCount());
 }
 
+test "tmux channel output line too large keeps the channel running" {
+    const testing = std.testing;
+
+    var channel = try Channel.init(testing.allocator);
+    defer channel.deinit();
+    var events: TestEvents = .{};
+    defer events.deinit(testing.allocator);
+    openTestChannel(&channel, &events);
+    channel.parser.max_bytes = 16;
+
+    const command = try channel.enqueueCommand("command-a");
+    try channel.feed(
+        "%output %1 more than sixteen bytes\n" ++
+            "%begin 2 2 1\nfits\n%end 2 2 1\n" ++
+            "%output %1 ok\n",
+        &events,
+    );
+
+    try testing.expectEqual(
+        std.meta.Tag(control.Notification).output_overflow,
+        events.items.items[1].notification,
+    );
+    try testing.expectEqual(command, events.items.items[2].command_ok);
+    try testing.expectEqual(
+        std.meta.Tag(control.Notification).output,
+        events.items.items[3].notification,
+    );
+    try testing.expectEqual(Channel.State.running, channel.state);
+}
+
 test "tmux channel handshake too large aborts" {
     const testing = std.testing;
 

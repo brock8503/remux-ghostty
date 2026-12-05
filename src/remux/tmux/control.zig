@@ -24,10 +24,11 @@ pub const Parser = struct {
     buffer: std.Io.Writer.Allocating,
 
     /// The maximum size in bytes of the buffer. This is used to limit
-    /// memory usage. If a notification exceeds this size, the client will
-    /// enter a broken state (the control mode session will be forcibly
-    /// exited and future data dropped). A block's data that exceeds it is
-    /// dropped instead, and the block reported as `block_overflow`.
+    /// memory usage. A notification line that exceeds it is dropped up to
+    /// its newline: pane output is reported as `output_overflow`, so the
+    /// pane can be recaptured, and anything else is logged by name. A
+    /// block's data that exceeds it is dropped too, and the block reported
+    /// as `block_overflow`.
     max_bytes: usize = 1024 * 1024,
 
     /// Metadata from the `%begin` guard for the active block. Valid only
@@ -47,8 +48,21 @@ pub const Parser = struct {
     /// the next '%' are the rest of its value rather than broken framing.
     after_subscription: bool = false,
 
+    /// The start of an overflowed notification line, enough for its name
+    /// and pane id. Valid only while `state` is `.notification_overflow`.
+    notification_head: [notification_head_capacity]u8 = undefined,
+    notification_head_len: usize = 0,
+
+    /// How many bytes an overflowed notification line has had so far.
+    /// Valid only while `state` is `.notification_overflow`.
+    notification_overflow_bytes: usize = 0,
+
     /// Bytes kept from the start of a block whose data is dropped.
     pub const block_head_capacity = 16;
+
+    /// Bytes kept from the start of a notification line that is dropped:
+    /// `%extended-output %` and a u64 pane id with room to spare.
+    pub const notification_head_capacity = 48;
 
     const State = enum {
         /// Outside of any active notifications. This should drop any output
@@ -67,6 +81,10 @@ pub const Parser = struct {
 
         /// Inside a begin/end block.
         block,
+
+        /// Inside a notification line that exceeded `max_bytes`. Its bytes
+        /// are dropped up to its newline; `notification_head` keeps its start.
+        notification_overflow,
 
         /// Inside a begin/end block whose data exceeded `max_bytes`. The
         /// buffer holds only the start of the current line, enough to
@@ -101,9 +119,9 @@ pub const Parser = struct {
 
     // Handle a byte of input.
     //
-    // If a notification reaches our byte limit this will return OutOfMemory.
-    // It only does this on the first time we exceed the limit; subsequent
-    // calls will return null as we drop all input in a broken state.
+    // A notification or block over our byte limit is dropped (see
+    // `max_bytes`). OutOfMemory means the buffer couldn't grow; the parser
+    // is not usable after it.
     pub fn put(self: *Parser, byte: u8) Allocator.Error!?Notification {
         // If we're in a broken state, just do nothing.
         //
@@ -194,18 +212,23 @@ pub const Parser = struct {
             },
 
             .block_overflow => return self.putBlockOverflow(byte),
+            .notification_overflow => return self.putNotificationOverflow(byte),
         }
 
         // Only enforce the limit on bytes we actually store, so a line
         // filling the buffer exactly can still be terminated.
         if (self.buffer.written().len >= self.max_bytes) {
-            if (self.state == .block) {
-                self.overflowBlock();
-                return self.putBlockOverflow(byte);
+            switch (self.state) {
+                .block => {
+                    self.overflowBlock();
+                    return self.putBlockOverflow(byte);
+                },
+                .notification => {
+                    self.overflowNotification();
+                    return self.putNotificationOverflow(byte);
+                },
+                else => unreachable,
             }
-
-            self.broken();
-            return error.OutOfMemory;
         }
 
         self.buffer.writer.writeByte(byte) catch |err| switch (err) {
@@ -237,6 +260,76 @@ pub const Parser = struct {
         std.mem.copyForwards(u8, written[0..kept.len], kept);
         self.buffer.shrinkRetainingCapacity(kept.len);
         self.state = .block_overflow;
+    }
+
+    /// Drop the active notification line. Lines are framed by newlines, so
+    /// the stream can still be followed. Its start is kept to name it.
+    fn overflowNotification(self: *Parser) void {
+        assert(self.state == .notification);
+        const written = self.buffer.written();
+        const head = written[0..@min(written.len, notification_head_capacity)];
+        @memcpy(self.notification_head[0..head.len], head);
+        self.notification_head_len = head.len;
+        self.notification_overflow_bytes = written.len;
+        self.buffer.clearRetainingCapacity();
+        self.state = .notification_overflow;
+    }
+
+    /// Drop a byte of an overflowed notification line until its newline,
+    /// then report it: pane output as `output_overflow`, anything else only
+    /// in the log, by name (its content may be the user's).
+    fn putNotificationOverflow(self: *Parser, byte: u8) ?Notification {
+        assert(self.state == .notification_overflow);
+        if (byte != '\n') {
+            self.notification_overflow_bytes += 1;
+            // Keep filling the head, in case the limit cut the line's name
+            // or pane id short.
+            if (self.notification_head_len < notification_head_capacity) {
+                self.notification_head[self.notification_head_len] = byte;
+                self.notification_head_len += 1;
+            }
+            return null;
+        }
+
+        self.state = .idle;
+        const head = self.notification_head[0..self.notification_head_len];
+        const bytes = self.notification_overflow_bytes;
+        const name = notificationName(head);
+        if (overflowedOutputPane(head)) |pane_id| {
+            log.warn(
+                "tmux control mode notification exceeded max_bytes={} name={s} pane={} bytes={}",
+                .{ self.max_bytes, name, pane_id, bytes },
+            );
+            return .{ .output_overflow = .{ .pane_id = pane_id, .bytes = bytes } };
+        }
+        log.warn(
+            "tmux control mode notification exceeded max_bytes={} name={s} bytes={}, dropped",
+            .{ self.max_bytes, name, bytes },
+        );
+        return null;
+    }
+
+    /// The pane of an overflowed `%output` or `%extended-output` line, from
+    /// its start.
+    fn overflowedOutputPane(head: []const u8) ?usize {
+        const prefix = for ([_][]const u8{ "%output %", "%extended-output %" }) |p| {
+            if (std.mem.startsWith(u8, head, p)) break p;
+        } else return null;
+        const rest = head[prefix.len..];
+        const id_end = std.mem.indexOfScalar(u8, rest, ' ') orelse return null;
+        return std.fmt.parseInt(usize, rest[0..id_end], 10) catch null;
+    }
+
+    /// A notification's name for the log: its first word when that is a
+    /// name tmux could send (letters, digits and dashes), else "unknown".
+    fn notificationName(head: []const u8) []const u8 {
+        const end = std.mem.indexOfScalar(u8, head, ' ') orelse head.len;
+        const name = head[0..end];
+        if (name.len < 2 or name.len > 32) return "unknown";
+        for (name[1..]) |b| {
+            if (!std.ascii.isAlphanumeric(b) and b != '-') return "unknown";
+        }
+        return name;
     }
 
     /// Drop a byte of an overflowed block's data until the block's guard.
@@ -865,6 +958,16 @@ pub const Notification = union(enum) {
     /// data was dropped; parsing continues after the block's guard.
     block_overflow: BlockOverflow,
 
+    /// A pane's `%output` or `%extended-output` line exceeded the parser's
+    /// `max_bytes` and was dropped, so the pane's mirror has fallen behind
+    /// tmux. Parsing continues on the next line.
+    output_overflow: struct {
+        pane_id: usize,
+
+        /// The size of the dropped line, its newline aside.
+        bytes: usize,
+    },
+
     /// Raw tmux-escaped output from a pane. Consumers that feed a terminal
     /// must decode `data` exactly once with `decodeEscapedOutput`.
     output: Output,
@@ -1110,16 +1213,94 @@ test "tmux block terminator exactly max_bytes" {
     try testing.expectEqualStrings("hello", n.block_end.data);
 }
 
-test "tmux exceeding max_bytes" {
+test "tmux notification exceeding max_bytes is dropped up to its newline" {
     const testing = std.testing;
     const alloc = testing.allocator;
 
     const line = "%sessions-changed";
     var c: Parser = .{ .buffer = .init(alloc), .max_bytes = line.len - 1 };
     defer c.deinit();
-    for (line[0 .. line.len - 1]) |byte| try testing.expect(try c.put(byte) == null);
-    try testing.expectError(error.OutOfMemory, c.put(line[line.len - 1]));
+    for (line) |byte| try testing.expect(try c.put(byte) == null);
     try testing.expect(try c.put('\n') == null);
+    try testing.expect(!c.isBroken());
+
+    // The next line parses.
+    for ("%exit") |byte| try testing.expect(try c.put(byte) == null);
+    const n = (try c.put('\n')).?;
+    try testing.expect(n == .exit);
+    try testing.expect(!c.isBroken());
+}
+
+test "tmux output exceeding max_bytes is reported for its pane" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var c: Parser = .{ .buffer = .init(alloc), .max_bytes = 64 };
+    defer c.deinit();
+    const data = "x" ** 1000;
+    for ("%output %42 " ++ data) |byte| try testing.expect(try c.put(byte) == null);
+    const n = (try c.put('\n')).?;
+    try testing.expect(n == .output_overflow);
+    try testing.expectEqual(@as(usize, 42), n.output_overflow.pane_id);
+    try testing.expectEqual(("%output %42 " ++ data).len, n.output_overflow.bytes);
+
+    // Output after it is parsed as usual.
+    for ("%output %42 ok") |byte| try testing.expect(try c.put(byte) == null);
+    const next = (try c.put('\n')).?;
+    try testing.expectEqual(@as(usize, 42), next.output.pane_id);
+    try testing.expectEqualStrings("ok", next.output.data);
+}
+
+test "tmux extended output exceeding max_bytes is reported for its pane" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var c: Parser = .{ .buffer = .init(alloc), .max_bytes = 64 };
+    defer c.deinit();
+    for ("%extended-output %7 12 : " ++ "y" ** 500 ++ "\r") |byte| {
+        try testing.expect(try c.put(byte) == null);
+    }
+    const n = (try c.put('\n')).?;
+    try testing.expectEqual(@as(usize, 7), n.output_overflow.pane_id);
+}
+
+test "tmux output header cut by max_bytes still names its pane" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // The limit falls inside the header; the head is filled past it.
+    var c: Parser = .{ .buffer = .init(alloc), .max_bytes = 4 };
+    defer c.deinit();
+    for ("%output %42 data") |byte| try testing.expect(try c.put(byte) == null);
+    const n = (try c.put('\n')).?;
+    try testing.expectEqual(@as(usize, 42), n.output_overflow.pane_id);
+
+    // A line whose header outgrows the head names no pane.
+    var d: Parser = .{ .buffer = .init(alloc), .max_bytes = 4 };
+    defer d.deinit();
+    for ("%output %" ++ "9" ** 60 ++ " data") |byte| try testing.expect(try d.put(byte) == null);
+    try testing.expect(try d.put('\n') == null);
+    try testing.expect(!d.isBroken());
+}
+
+test "tmux megabyte output line fed whole is dropped and parsing goes on" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var c: Parser = .{ .buffer = .init(alloc) };
+    defer c.deinit();
+    const big = try alloc.alloc(u8, c.max_bytes + 1);
+    defer alloc.free(big);
+    @memset(big, 'z');
+    for ("%output %3 ") |byte| try testing.expect(try c.put(byte) == null);
+    for (big) |byte| try testing.expect(try c.put(byte) == null);
+    const n = (try c.put('\n')).?;
+    try testing.expectEqual(@as(usize, 3), n.output_overflow.pane_id);
+    try testing.expectEqual(big.len + "%output %3 ".len, n.output_overflow.bytes);
+
+    for ("%window-add @2") |byte| try testing.expect(try c.put(byte) == null);
+    const next = (try c.put('\n')).?;
+    try testing.expectEqual(@as(usize, 2), next.window_add.id);
 }
 
 test "tmux block exceeding max_bytes is dropped up to its guard" {

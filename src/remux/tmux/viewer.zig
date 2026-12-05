@@ -1620,6 +1620,26 @@ pub const Viewer = struct {
                 if (self.panes.get(id)) |pane| pane.flow_paused = false;
                 return &.{};
             },
+            // A line of the pane's output was too long for the parser and
+            // was dropped, so its mirror has fallen behind tmux, as after a
+            // pause: a shown pane is recaptured now and a hidden one when
+            // it's shown. A recapture already in flight covers it.
+            .output_overflow => |overflow| {
+                const pane = self.panes.get(overflow.pane_id) orelse return &.{};
+                switch (pane.phase) {
+                    .live => {},
+                    .initial_hydrating => {
+                        pane.stale = true;
+                        return &.{};
+                    },
+                    else => return &.{},
+                }
+                if (!self.staleIfShownLive(overflow.pane_id)) {
+                    pane.stale = true;
+                    return &.{};
+                }
+                snapshot = true;
+            },
             .window_pane_changed => |info| return if (self.windowPaneChanged(
                 info.window_id,
                 info.pane_id,
@@ -1694,6 +1714,7 @@ pub const Viewer = struct {
             .extended_output,
             .pause,
             .@"continue",
+            .output_overflow,
             .window_pane_changed,
             .session_window_changed,
             .subscription_changed,
@@ -4727,6 +4748,54 @@ test "paused shown pane is recaptured now" {
     // The recapture's own pause is reported too, and changes nothing.
     try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .pause = 1 } }).len);
     try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, shown.phase);
+}
+
+test "overflowed output on a shown pane recaptures it" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const shown = viewer.panes.get(1).?;
+
+    const actions = viewer.next(.{ .tmux = .{ .output_overflow = .{
+        .pane_id = 1,
+        .bytes = 2 * 1024 * 1024,
+    } } });
+    try testing.expect(testCommandWith(actions, "refresh-client -A '%1:pause'") != null);
+    try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, shown.phase);
+    try testing.expect(!shown.flow_paused);
+    try testing.expect(viewer.state != .defunct);
+
+    // Another while recapturing asks for nothing more.
+    const queued = viewer.command_queue.len();
+    try expectNoCommand(viewer.next(.{ .tmux = .{ .output_overflow = .{
+        .pane_id = 1,
+        .bytes = 10,
+    } } }));
+    try testing.expectEqual(queued, viewer.command_queue.len());
+}
+
+test "overflowed output on a hidden pane recaptures it when shown" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const hidden = viewer.panes.get(2).?;
+
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .output_overflow = .{
+        .pane_id = 2,
+        .bytes = 10,
+    } } }).len);
+    try testing.expect(hidden.stale and !hidden.flow_paused);
+    try testing.expectEqual(0, viewer.command_queue.len());
+
+    _ = testSelectWindow(&viewer, 2);
+    try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, hidden.phase);
+
+    // Unknown panes are ignored.
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .output_overflow = .{
+        .pane_id = 99,
+        .bytes = 10,
+    } } }).len);
+    try testing.expect(viewer.state != .defunct);
 }
 
 test "old extended output triggers a snapshot" {
