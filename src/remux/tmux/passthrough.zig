@@ -29,8 +29,8 @@ pub const Unwrapper = struct {
         begins: u32 = 0,
         ends: u32 = 0,
         /// A lone ESC inside a passthrough (another sequence's, not a doubled
-        /// one or the terminator): the inner sequence it lands in breaks, and
-        /// what follows can show as text.
+        /// one or the terminator): the inner sequence it lands in gets the
+        /// other sequence's bytes as data, so an image upload is garbled.
         foreign_escapes: u32 = 0,
         /// Up to 32 bytes of output around the first foreign ESC: what broke
         /// in, for diagnostics.
@@ -139,9 +139,14 @@ pub const Unwrapper = struct {
                             if (ended) |f| f(ctx);
                         },
                         else => {
-                            // A lone ESC tmux would also pass on.
+                            // A lone ESC, another program's sequence
+                            // landing inside this one. tmux drops the ESC
+                            // and keeps the byte as passthrough data, so
+                            // the inner sequence goes on (its data now
+                            // garbled) and nothing after the break shows
+                            // as text. Do the same.
                             self.stats.noteBreak(data, i - 1);
-                            emit(ctx, &.{ esc, c });
+                            emit(ctx, &.{c});
                             self.state = .inner;
                         },
                     }
@@ -180,6 +185,11 @@ test "passthrough split at every byte" {
 test "other escapes pass through unchanged" {
     try expectUnwrap(&.{"\x1b[2J\x1bP1q#0\x1b\\\x1bPtmuX"}, "\x1b[2J\x1bP1q#0\x1b\\\x1bPtmuX");
     try expectUnwrap(&.{ "\x1bPtm", "x" }, "\x1bPtmx");
+}
+
+test "a lone ESC inside a passthrough is dropped, as tmux drops it" {
+    // tmux keeps the byte after a lone ESC as passthrough data and drops the ESC, so the inner sequence goes on.
+    try expectUnwrap(&.{"\x1bPtmux;\x1b\x1b_Gab\x1b[31mcd\x1b\x1b\\\x1b\\e"}, "\x1b_Gab[31mcd\x1b\\e");
 }
 
 test "passthrough counts begins, ends and foreign escapes" {

@@ -8628,6 +8628,20 @@ test "a recapture in the middle of a passthrough kitty upload prints none of it"
     try testing.expectEqualStrings("SNAPok", contents);
 }
 
+test "a passthrough another program's sequence breaks into prints none of its data" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try testResizePane(&viewer, 1, 3, "");
+
+    // A second writer on the pane's tty lands a colour change inside an upload's chunk. tmux keeps the whole
+    // chunk as passthrough (its grid shows only "ok"), so the pane must not show the base64 after the break.
+    testOutput(&viewer, 1, "\x1bPtmux;\x1b\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b[31mBBBB\x1b\x1b\\\x1b\\ok");
+    const contents = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("ok", contents);
+}
+
 test "a recaptured pane does not swallow output after an unterminated passthrough" {
     var viewer = try Viewer.init(testing.io, testing.allocator, .{});
     defer viewer.deinit();

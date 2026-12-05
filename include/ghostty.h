@@ -1824,7 +1824,7 @@ GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_topology_visit(
 
 // What a pane's tmux passthroughs have done since it was tracked, for
 // diagnostics: passthroughs begun and ended, lone ESCs inside one (another
-// sequence breaking it, after which its data can show as text), recaptures
+// sequence breaking in, which garbles the passthrough's data), recaptures
 // that came while one was open, and up to 32 bytes of output around the first
 // break.
 typedef struct {
