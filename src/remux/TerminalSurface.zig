@@ -684,6 +684,63 @@ pub fn imageAt(
     return .{ .width = image.width, .height = image.height, .rgba = rgba };
 }
 
+/// Unicode placeholder cells in the viewport whose image isn't stored: the
+/// cells of one image id, as the smallest box of viewport cells that holds
+/// them. tmux keeps a pane's placeholder text but never its kitty uploads,
+/// so a pane recaptured after its upload was lost shows these as blank.
+pub const MissingImage = extern struct {
+    image_id: u32,
+    col: u32,
+    row: u32,
+    cols: u32,
+    rows: u32,
+};
+
+/// Fill `out` with the viewport's placeholder runs whose image isn't in the
+/// store, merged per image id, top to bottom. Returns how many were found,
+/// which may be more than `out` holds; past `out`, runs no longer merge, so
+/// the count only says there are more. An image still uploading counts as
+/// stored.
+pub fn missingImages(self: *TerminalSurface, out: []MissingImage) usize {
+    self.shared.mutex.lockUncancelable(global.io());
+    defer self.shared.mutex.unlock(global.io());
+
+    const screen = self.shared.terminal.screens.active;
+    const pages = &screen.pages;
+    const storage = &screen.kitty_images;
+    const bottom_right = pages.getBottomRight(.viewport) orelse return 0;
+    var top_left = pages.getTopLeft(.viewport);
+    top_left.x = 0;
+
+    var count: usize = 0;
+    var it = terminal.kitty.graphics.unicode.placementIterator(top_left, bottom_right);
+    runs: while (it.next()) |vp| {
+        if (storage.imageById(vp.image_id) != null) continue;
+        const point = pages.pointFromPin(.viewport, vp.pin) orelse continue;
+        const row: u32 = @intCast(point.viewport.y);
+        const col: u32 = @intCast(point.viewport.x);
+        for (out[0..@min(count, out.len)]) |*box| {
+            if (box.image_id != vp.image_id) continue;
+            const right = @max(box.col + box.cols, col + vp.width);
+            const bottom = @max(box.row + box.rows, row + 1);
+            box.col = @min(box.col, col);
+            box.row = @min(box.row, row);
+            box.cols = right - box.col;
+            box.rows = bottom - box.row;
+            continue :runs;
+        }
+        if (count < out.len) out[count] = .{
+            .image_id = vp.image_id,
+            .col = col,
+            .row = row,
+            .cols = vp.width,
+            .rows = 1,
+        };
+        count += 1;
+    }
+    return count;
+}
+
 /// The image drawn by the unicode placeholder run covering pin, using the
 /// same placeholder decoding as the renderer. Requires the virtual
 /// placement the run refers to, as drawing does. Caller holds the lock.
@@ -4183,6 +4240,48 @@ test "image_at returns the image under placeholders with explicit diacritics" {
 
     // The plain cell right after the placeholders is not part of it.
     try testing.expect(try surface.imageAt(testing.allocator, 45, 5) == null);
+}
+
+test "missing_images finds placeholders whose image never arrived" {
+    const testing = std.testing;
+    const shared = try testImageSurfaceShared();
+    defer shared.release();
+    var surface = testSurface(testing.allocator, shared, null);
+
+    // Image 9 is stored, image 12 isn't: its upload was lost. Image 12's
+    // placeholders take columns 4..6 of rows 1 and 2.
+    const red = [_]u8{ 255, 0, 0, 255 } ** 4;
+    try testAddVirtualImage(shared, 9, &red);
+    testFeed(shared, "\x1b[1;1H\x1b[38;5;9m\u{10EEEE}\u{10EEEE}\x1b[39m");
+    testFeed(shared, "\x1b[2;5H\x1b[38;5;12m\u{10EEEE}\u{10EEEE}\u{10EEEE}\x1b[39m");
+    testFeed(shared, "\x1b[3;5H\x1b[38;5;12m\u{10EEEE}\u{10EEEE}\u{10EEEE}\x1b[39m");
+
+    var out: [4]MissingImage = undefined;
+    try testing.expectEqual(@as(usize, 1), surface.missingImages(&out));
+    try testing.expectEqual(MissingImage{
+        .image_id = 12,
+        .col = 4,
+        .row = 1,
+        .cols = 3,
+        .rows = 2,
+    }, out[0]);
+
+    // With no room nothing merges, so it counts runs, still above zero.
+    try testing.expect(surface.missingImages(out[0..0]) > 0);
+}
+
+test "missing_images is empty when every placeholder's image is stored" {
+    const testing = std.testing;
+    const shared = try testImageSurfaceShared();
+    defer shared.release();
+    var surface = testSurface(testing.allocator, shared, null);
+
+    const red = [_]u8{ 255, 0, 0, 255 } ** 4;
+    try testAddVirtualImage(shared, 9, &red);
+    testFeed(shared, "\x1b[1;3H\x1b[38;5;9m\u{10EEEE}\u{10EEEE}\x1b[39mplain");
+
+    var out: [4]MissingImage = undefined;
+    try testing.expectEqual(@as(usize, 0), surface.missingImages(&out));
 }
 
 test "image_at misses outside the placement" {

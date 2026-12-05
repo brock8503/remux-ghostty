@@ -160,6 +160,8 @@ pub const Image = extern struct {
     rgba_len: usize,
 };
 
+pub const MissingImage = TerminalSurface.MissingImage;
+
 const empty_image: Image = .{
     .width = 0,
     .height = 0,
@@ -751,6 +753,26 @@ pub const CAPI = if (apprt.runtime == apprt.embedded) struct {
         return .ok;
     }
 
+    export fn ghostty_terminal_surface_missing_images(
+        surface: ?*Surface,
+        out_ptr: ?[*]MissingImage,
+        capacity: usize,
+        out_count_ptr: ?*usize,
+    ) Result {
+        if (out_count_ptr) |out| out.* = 0;
+        const value = surface orelse return .invalid_input;
+        const out_count = out_count_ptr orelse return .invalid_input;
+        var none: [0]MissingImage = .{};
+        const out: []MissingImage = if (out_ptr) |ptr|
+            ptr[0..capacity]
+        else if (capacity == 0)
+            &none
+        else
+            return .invalid_input;
+        out_count.* = value.core.missingImages(out);
+        return .ok;
+    }
+
     export fn ghostty_terminal_image_free(image_ptr: ?*Image) void {
         const image = image_ptr orelse return;
         if (image.rgba) |ptr| image_alloc.free(ptr[0..image.rgba_len]);
@@ -1054,6 +1076,8 @@ test "terminal surface C ABI matches ghostty header" {
     try expectStructLayout(Image, c.ghostty_terminal_image_s);
     try testing.expect(@hasDecl(c, "ghostty_terminal_surface_image_at"));
     try testing.expect(@hasDecl(c, "ghostty_terminal_image_free"));
+    try expectStructLayout(MissingImage, c.ghostty_terminal_missing_image_s);
+    try testing.expect(@hasDecl(c, "ghostty_terminal_surface_missing_images"));
     try expectStructLayout(Scrollbar, c.ghostty_terminal_surface_scrollbar_s);
     try expectStructLayout(
         InteractionState,
@@ -1608,6 +1632,30 @@ test "terminal surface C key conversion matches upstream's" {
     try testing.expectEqualStrings("", fallback.utf8);
     try testing.expectEqual(@as(u21, 0), fallback.unshifted_codepoint);
     try testing.expect(!fallback.composing);
+}
+
+test "terminal surface missing_images C ABI rejects null input" {
+    if (comptime apprt.runtime != apprt.embedded) return error.SkipZigTest;
+    const testing = std.testing;
+    var count: usize = 9;
+    var boxes: [2]MissingImage = undefined;
+    try testing.expectEqual(
+        Result.invalid_input,
+        CAPI.ghostty_terminal_surface_missing_images(null, &boxes, boxes.len, &count),
+    );
+    try testing.expectEqual(@as(usize, 0), count);
+
+    const fake_surface: *CAPI.Surface = @ptrFromInt(@alignOf(CAPI.Surface));
+    try testing.expectEqual(
+        Result.invalid_input,
+        CAPI.ghostty_terminal_surface_missing_images(fake_surface, &boxes, boxes.len, null),
+    );
+    count = 9;
+    try testing.expectEqual(
+        Result.invalid_input,
+        CAPI.ghostty_terminal_surface_missing_images(fake_surface, null, 1, &count),
+    );
+    try testing.expectEqual(@as(usize, 0), count);
 }
 
 test "terminal surface image_at C ABI rejects null input and frees safely" {

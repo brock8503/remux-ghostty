@@ -2105,6 +2105,30 @@ GHOSTTY_API ghostty_terminal_surface_result_e ghostty_terminal_surface_image_at(
     bool* out_matched,
     ghostty_terminal_image_s* out_image);
 
+// The unicode placeholder cells of one kitty image that isn't stored, as the
+// smallest box of viewport cells holding them. tmux keeps a pane's placeholder
+// text but never its kitty uploads, so a pane recaptured after an upload was
+// lost (a pause, a relaunch) shows these cells blank.
+typedef struct {
+  uint32_t image_id;
+  uint32_t col;
+  uint32_t row;
+  uint32_t cols;
+  uint32_t rows;
+} ghostty_terminal_missing_image_s;
+
+// Writes up to capacity boxes to out, one per missing image id, top to bottom,
+// and how many there are to out_count. A count above capacity means some were
+// left out (past capacity, runs are counted unmerged). Rows and columns follow
+// the scrolled viewport, as ghostty_terminal_surface_read_viewport_rows does.
+// An image still uploading counts as stored. out may be NULL when capacity is
+// 0; out_count is 0 on every failure.
+GHOSTTY_API ghostty_terminal_surface_result_e
+ghostty_terminal_surface_missing_images(ghostty_terminal_surface_t,
+                                        ghostty_terminal_missing_image_s* out,
+                                        size_t capacity,
+                                        size_t* out_count);
+
 // Frees the pixels of an image from ghostty_terminal_surface_image_at and
 // zeroes it. NULL and zeroed images are ignored.
 GHOSTTY_API void ghostty_terminal_image_free(ghostty_terminal_image_s*);
