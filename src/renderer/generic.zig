@@ -104,6 +104,66 @@ fn firstTopOverscanRow(
     return @as(usize, top_rows) -| state.overscan.above;
 }
 
+/// The links at rest on every row a frame draws: the host's overscan rows
+/// above and below the viewport too, so a link that starts in them is whole.
+/// `cells` are keyed by `row_data` index (the cell row); `wraps` are the
+/// first and last `row_data` index of each link that spans rows.
+fn restLinks(arena: Allocator, state: *const terminal.RenderState) !struct {
+    cells: terminal.RenderState.CellSet,
+    wraps: []const [2]usize,
+} {
+    const row_slice = state.row_data.slice();
+    const range = state.rowDataRange();
+    const first = range.start;
+    const count = @min(range.end, row_slice.len) -| first;
+    const row_cells = row_slice.items(.cells)[first..][0..count];
+    const row_raws = row_slice.items(.raw)[first..][0..count];
+
+    const grid = try arena.alloc([]u21, count);
+    for (grid, row_cells) |*row, *cells| {
+        row.* = try arena.alloc(u21, state.cols);
+        @memset(row.*, ' ');
+        const raws = cells.slice().items(.raw);
+        for (raws[0..@min(raws.len, state.cols)], 0..) |raw, x| {
+            row.*[x] = if (raw.wide == .spacer_tail)
+                rest_links.spacer
+            else switch (raw.codepoint()) {
+                0 => ' ',
+                else => |c| c,
+            };
+        }
+    }
+
+    // The first row drawn may go on from a row above it that isn't drawn:
+    // Ghostty wrapped it there, or there is history above (a program may
+    // have wrapped it with an indent). A link starting that row may be
+    // only the end of one, and an address's tail reads as a path, so it
+    // stays plain. With overscan short of the request, the first row drawn
+    // is history's first, and nothing is above it.
+    const continues_above = count > 0 and (row_raws[0].wrap_continuation or
+        (state.overscan_request.above > 0 and state.overscan.above == state.overscan_request.above));
+
+    const spans = try rest_links.find(arena, grid);
+    var set: terminal.RenderState.CellSet = .empty;
+    var wraps: std.ArrayList([2]usize) = .empty;
+    for (spans) |span| {
+        if (continues_above and rest_links.startsRow(grid, span)) continue;
+        var row = span.start.row;
+        var col = span.start.col;
+        while (true) {
+            if (grid[row][col] != ' ') try set.put(arena, .{ .x = @intCast(col), .y = @intCast(first + row) }, {});
+            if (row == span.end.row and col == span.end.col) break;
+            col += 1;
+            if (col == state.cols) {
+                row += 1;
+                col = 0;
+            }
+        }
+        if (span.end.row > span.start.row) try wraps.append(arena, .{ first + span.start.row, first + span.end.row });
+    }
+    return .{ .cells = set, .wraps = wraps.items };
+}
+
 const ScreenSizeUniformInputs = struct {
     screen: renderer.ScreenSize,
     padding: renderer.Padding,
@@ -3238,60 +3298,24 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // });
         }
 
-        /// Find the links at rest on the viewport for this frame's cells,
-        /// and redraw every row of one that spans rows when any of them, now
-        /// or last frame, changed.
+        /// Find the links at rest on every row this frame draws (see
+        /// `restLinks`), and redraw every row of one that spans rows when
+        /// any of them, now or last frame, changed.
         fn findRestLinks(self: *Self, arena: Allocator) !void {
             const state = &self.terminal_state;
-            const row_slice = state.row_data.slice();
-            const vp_start = state.viewportStart();
-            const row_cells = row_slice.items(.cells)[vp_start..][0..state.rows];
-            const row_dirty = row_slice.items(.dirty)[vp_start..][0..state.rows];
-
-            const grid = try arena.alloc([]u21, state.rows);
-            for (grid, row_cells) |*row, *cells| {
-                row.* = try arena.alloc(u21, state.cols);
-                @memset(row.*, ' ');
-                const raws = cells.slice().items(.raw);
-                for (raws[0..@min(raws.len, state.cols)], 0..) |raw, x| {
-                    row.*[x] = if (raw.wide == .spacer_tail)
-                        rest_links.spacer
-                    else switch (raw.codepoint()) {
-                        0 => ' ',
-                        else => |c| c,
-                    };
-                }
-            }
-
-            const spans = try rest_links.find(arena, grid);
-            var set: terminal.RenderState.CellSet = .empty;
-            var wraps: std.ArrayList([2]usize) = .empty;
-            defer wraps.deinit(self.alloc);
-            for (spans) |span| {
-                var row = span.start.row;
-                var col = span.start.col;
-                while (true) {
-                    if (grid[row][col] != ' ') try set.put(arena, .{ .x = @intCast(col), .y = @intCast(row) }, {});
-                    if (row == span.end.row and col == span.end.col) break;
-                    col += 1;
-                    if (col == state.cols) {
-                        row += 1;
-                        col = 0;
-                    }
-                }
-                if (span.end.row > span.start.row) try wraps.append(self.alloc, .{ span.start.row, span.end.row });
-            }
-
-            for ([_][]const [2]usize{ wraps.items, self.remux_rest_link_rows.items }) |list| {
+            const found = try restLinks(arena, state);
+            const range = state.rowDataRange();
+            const all_dirty = state.row_data.items(.dirty);
+            for ([_][]const [2]usize{ found.wraps, self.remux_rest_link_rows.items }) |list| {
                 for (list) |rows| {
-                    if (rows[1] >= state.rows) continue;
-                    const changed = std.mem.indexOfScalar(bool, row_dirty[rows[0] .. rows[1] + 1], true) != null;
-                    if (changed) @memset(row_dirty[rows[0] .. rows[1] + 1], true);
+                    if (rows[0] < range.start or rows[1] >= @min(range.end, all_dirty.len)) continue;
+                    const changed = std.mem.indexOfScalar(bool, all_dirty[rows[0] .. rows[1] + 1], true) != null;
+                    if (changed) @memset(all_dirty[rows[0] .. rows[1] + 1], true);
                 }
             }
             self.remux_rest_link_rows.clearRetainingCapacity();
-            try self.remux_rest_link_rows.appendSlice(self.alloc, wraps.items);
-            self.remux_rest_links = set;
+            try self.remux_rest_link_rows.appendSlice(self.alloc, found.wraps);
+            self.remux_rest_links = found.cells;
         }
 
         fn rebuildRow(
@@ -3481,11 +3505,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 );
                 const fg_style = fg_style: {
                     // A link at rest, in text the program left uncoloured.
-                    if (style.fg_color == .none and y >= self.top_overscan_rows and
-                        self.remux_rest_links.contains(.{
-                            .x = @intCast(x),
-                            .y = @intCast(y - self.top_overscan_rows),
-                        }))
+                    if (style.fg_color == .none and
+                        self.remux_rest_links.contains(.{ .x = @intCast(x), .y = @intCast(y) }))
                         break :fg_style state.colors.palette[6];
                     break :fg_style style.fg(.{
                         .default = state.colors.foreground,
@@ -4421,4 +4442,61 @@ test "scrollbar delivery remains dirty until accepted" {
 
     emitScrollbar(sink, .zero, &dirty);
     try testing.expectEqual(@as(usize, 2), context.calls);
+}
+
+test "remux: a link starting in the top overscan rows is coloured whole" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 20, .rows = 2 });
+    defer t.deinit(alloc);
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    state.overscan_request = .{ .above = 2 };
+
+    // An address a program wrapped with an indent, starting in the second
+    // overscan row and ending in the grid.
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("top\r\n  https://example.co\r\n  m/a/very/long/path\r\n  /x?y=2&z=3#frag");
+    try state.update(alloc, &t);
+    try testing.expectEqual(@as(usize, 2), state.overscan.above);
+
+    const found = try restLinks(arena, &state);
+    const rows = [_][]const u8{ "top", "  https://example.co", "  m/a/very/long/path", "  /x?y=2&z=3#frag" };
+    for (rows, 0..) |text, y| for (text, 0..) |c, x| {
+        const linked = found.cells.contains(.{ .x = @intCast(x), .y = @intCast(y) });
+        try testing.expectEqual(y > 0 and c != ' ', linked);
+    };
+    try testing.expectEqual(@as(usize, 1), found.wraps.len);
+    try testing.expectEqual([2]usize{ 1, 3 }, found.wraps[0]);
+}
+
+test "remux: a link going on from above the rows drawn stays plain" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 20, .rows = 2 });
+    defer t.deinit(alloc);
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    state.overscan_request = .{ .above = 1 };
+
+    // The address starts a row above the one overscan row: what is drawn
+    // of it is a tail that would read as a path.
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("  https://example.co\r\n  m/a/very/long/path\r\n  /x?y=2&z=3#frag\r\nsee src/a.swift");
+    try state.update(alloc, &t);
+    try testing.expectEqual(@as(usize, 1), state.overscan.above);
+
+    const found = try restLinks(arena, &state);
+    try testing.expectEqual(@as(usize, 0), found.wraps.len);
+    // Only the path in the last row, `src/a.swift`, is a link.
+    try testing.expectEqual(@as(usize, 11), found.cells.count());
+    try testing.expect(found.cells.contains(.{ .x = 4, .y = 2 }));
 }

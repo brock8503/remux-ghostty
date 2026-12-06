@@ -146,7 +146,8 @@ fn scan(
             const next = grid[row + 1];
             var start: usize = 0;
             while (start < cols and next[start] == ' ') start += 1;
-            if (start < cols and next[start] != spacer and isPart(next[start])) continued = start;
+            if (start < cols and next[start] != spacer and isPart(next[start]) and
+                !isSentenceBreak(grid[row][cols - 1], next[start..])) continued = start;
         }
         if (col >= cols) {
             row += 1;
@@ -154,6 +155,33 @@ fn scan(
         }
     }
     if (run.chars.items.len > 0) try matcher(alloc, &run, out);
+}
+
+/// Whether `span` starts its first row at that row's first character: it
+/// may go on from a row above, past the grid.
+pub fn startsRow(grid: []const []const u21, span: Span) bool {
+    if (span.start.row != 0) return false;
+    for (grid[0][0..span.start.col]) |c| if (c != ' ') return false;
+    return true;
+}
+
+/// Whether a row ending in `end` and the next row starting `start` (past
+/// any indent) are a sentence's end and the next's start, not a path a wrap
+/// cut: punctuation ending the row, then a capital starting a word
+/// (`directory.` then `I'm` or `The`). Such rows aren't joined. The app's
+/// `TerminalPreviewTapTarget.isSentenceBreak`.
+pub fn isSentenceBreak(end: u21, start: []const u21) bool {
+    if (end >= 0x80 or std.mem.indexOfScalar(u8, ".!?,;:", @intCast(end)) == null) return false;
+    if (start.len == 0 or !isUpper(start[0])) return false;
+    if (start.len < 2 or start[1] == spacer) return true;
+    const following = start[1];
+    return isLetter(following) or following == '\'' or following == 0x2019 or following == ' ' or
+        following == '\t' or isUnicodeSpace(following);
+}
+
+fn isUpper(c: u21) bool {
+    return (c >= 'A' and c <= 'Z') or (c >= 0xC0 and c <= 0xDE and c != 0xD7) or
+        (c >= 0x391 and c <= 0x3A9) or (c >= 0x410 and c <= 0x42F);
 }
 
 fn lower(c: u21) u21 {
@@ -326,10 +354,14 @@ pub fn looksLikePath(path: []const u21) bool {
         if (parts > 2) return true;
         return name.len > 0 and name[0] >= 'A' and name[0] <= 'Z';
     }
-    // A bare name needs a real extension: `README.md`, not `v1.2` or `e.g`.
+    // A bare name needs a real extension: `README.md`, not `v1.2` or `e.g`;
+    // a one-letter one is lower case (`main.c`) or a capital one in use
+    // (`analysis.R`), not the `I` of `directory.I` a sentence's wrap joins.
+    const real_extension = ext.len != 1 or !isUpper(ext[0]) or
+        std.mem.indexOfScalar(u8, "CHRSMDFZ", @intCast(ext[0])) != null;
     var stem_has_letter = false;
     for (stem) |c| stem_has_letter = stem_has_letter or isLetter(c);
-    return has_extension and stem.len >= 2 and stem_has_letter;
+    return has_extension and real_extension and stem.len >= 2 and stem_has_letter;
 }
 
 const testing = std.testing;

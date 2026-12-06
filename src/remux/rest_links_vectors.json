@@ -24,6 +24,9 @@
     {"name": "an address Ink wrapped with an indent", "cols": 20, "rows": ["  https://example.co", "  m/docs/page ok"], "links": ["https://example.com/docs/page"]},
     {"name": "a path Ink wrapped with an indent", "cols": 20, "rows": ["  see src/views/Prev", "  iewSheet.swift"], "links": ["src/views/PreviewSheet.swift"]},
     {"name": "a home path Ink wrapped, ending a sentence", "cols": 37, "rows": ["  agent. The mock is at", "  ~/Development/scratch/voicemux-mock", "  s/window-agent-dot/mock.png."], "links": ["~/Development/scratch/voicemux-mocks/window-agent-dot/mock.png"]},
-    {"name": "a row that ends early does not join", "cols": 20, "rows": ["see src/a/b.swift", "next.md is here"], "links": ["src/a/b.swift", "next.md"]}
+    {"name": "a row that ends early does not join", "cols": 20, "rows": ["see src/a/b.swift", "next.md is here"], "links": ["src/a/b.swift", "next.md"]},
+    {"name": "a sentence's end and the next's start do not join", "cols": 37, "rows": ["\u25cf The per-byte append was quadratic", "  on large images, and the cache", "  index can double-count a file", "  through a symlinked temp directory.", "  I'm fixing both before the build."], "links": []},
+    {"name": "a long address wrapped over four rows, query and fragment too", "cols": 37, "rows": ["  https://example.com/a/very/long/pat", "  h/that/wraps/across/the/rows/of/an/", "  phone/screen/with/a/query?first=1&s", "  econd=two&third=three#fragment"], "links": ["https://example.com/a/very/long/path/that/wraps/across/the/rows/of/an/phone/screen/with/a/query?first=1&second=two&third=three#fragment"]},
+    {"name": "a one-letter extension is lower case or one in use", "cols": 70, "rows": ["main.c util.h analysis.R boot.S end.A e.g directory.I"], "links": ["main.c", "util.h", "analysis.R", "boot.S"]}
   ]
 }
