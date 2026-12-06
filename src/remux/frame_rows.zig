@@ -9,15 +9,36 @@ const std = @import("std");
 
 /// One frame's rows in surface pixels from the surface's top edge, padding included; a row scrolled partly off the
 /// top starts above 0. -1 means none: no cursor shown (both cursor values), or nothing drawn. The layout is part of
-/// the embedder contract (16 bytes, read by offset): a cursor is there when its bottom is below its top.
+/// the embedder contract (48 bytes, read by offset): a cursor is there when its bottom is below its top. Version 1
+/// was the first 16 bytes alone; an embedder reading only those reads them as before.
 pub const FrameRows = extern struct {
     cursor_top: f32 = -1,
     cursor_bottom: f32 = -1,
     content_bottom: f32 = -1,
     /// The layout's version; 0 only in a value that never described a frame.
     version: u32 = 0,
+    /// Since version 2: the scroll state the frame was drawn at, the terminal's scrollbar as the frame's cells were
+    /// rebuilt from it (`terminal.Scrollbar`), so the embedder lays out the frame's rows by where they are in the
+    /// history rather than by the terminal's newer state.
+    scroll_total: u64 = 0,
+    scroll_offset: u64 = 0,
+    scroll_len: u64 = 0,
+    /// The part of a row the frame is scrolled by, in rows.
+    scroll_cell_offset: f32 = 0,
+    reserved: u32 = 0,
 
-    pub const current_version: u32 = 1;
+    pub const current_version: u32 = 2;
+
+    /// These rows with the scroll state the frame was drawn at: `scrollbar` is a `terminal.Scrollbar` (total, offset
+    /// and len), `cell_offset` the part of a row the frame is scrolled by.
+    pub fn withScroll(self: FrameRows, scrollbar: anytype, cell_offset: f32) FrameRows {
+        var rows = self;
+        rows.scroll_total = scrollbar.total;
+        rows.scroll_offset = scrollbar.offset;
+        rows.scroll_len = scrollbar.len;
+        rows.scroll_cell_offset = cell_offset;
+        return rows;
+    }
 };
 
 /// The layer key holding a frame's `FrameRows` as NSData: `[layer valueForKey:@"remuxFrameRows"]`.
@@ -85,7 +106,9 @@ pub fn ofRenderer(renderer: anytype) FrameRows {
         }
         if (placementBottom(grid, placement)) |bottom| image_bottom = @max(image_bottom orelse bottom, bottom);
     }
-    return measure(grid, cells.fg_rows, cells.activeBackgroundCells(), renderer.remux_cursor.row, image_bottom);
+    const rows = measure(grid, cells.fg_rows, cells.activeBackgroundCells(), renderer.remux_cursor.row, image_bottom);
+    // The renderer sets its scrollbar under the draw lock with the cells, from the same terminal snapshot.
+    return rows.withScroll(renderer.scrollbar, renderer.uniforms.scroll_cell_offset);
 }
 
 /// The bottom of a Kitty image placement, or null when it starts at or below the surface's bottom edge or ends above
@@ -172,11 +195,31 @@ fn testRows(text_rows: []const usize) [10]TestRow {
 }
 
 test "frame rows: the layout the embedder reads" {
-    try testing.expectEqual(@as(usize, 16), @sizeOf(FrameRows));
+    try testing.expectEqual(@as(usize, 48), @sizeOf(FrameRows));
+    try testing.expectEqual(@as(usize, 16), @offsetOf(FrameRows, "scroll_total"));
+    try testing.expectEqual(@as(usize, 24), @offsetOf(FrameRows, "scroll_offset"));
+    try testing.expectEqual(@as(usize, 32), @offsetOf(FrameRows, "scroll_len"));
+    try testing.expectEqual(@as(usize, 40), @offsetOf(FrameRows, "scroll_cell_offset"));
+    try testing.expectEqual(@as(u32, 2), FrameRows.current_version);
     try testing.expectEqual(@as(usize, 0), @offsetOf(FrameRows, "cursor_top"));
     try testing.expectEqual(@as(usize, 4), @offsetOf(FrameRows, "cursor_bottom"));
     try testing.expectEqual(@as(usize, 8), @offsetOf(FrameRows, "content_bottom"));
     try testing.expectEqual(@as(usize, 12), @offsetOf(FrameRows, "version"));
+}
+
+test "frame rows: the scroll state goes with the rows, byte for byte as the embedder reads them" {
+    const Scrollbar = @import("../terminal/main.zig").Scrollbar;
+    const rows = (FrameRows{
+        .cursor_top = 22,
+        .cursor_bottom = 42,
+        .content_bottom = 62,
+        .version = FrameRows.current_version,
+    }).withScroll(Scrollbar{ .total = 700, .offset = 617, .len = 83 }, 0.25);
+    try testing.expectEqual(@as(f32, 42), rows.cursor_bottom);
+    // The same vector the app's GhosttyFrameRowsTests decodes.
+    var expected: [48]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&expected, "0000b041000028420000784202000000bc02000000000000690200000000000053000000000000000000803e00000000");
+    try testing.expectEqualSlices(u8, &expected, std.mem.asBytes(&rows));
 }
 
 test "frame rows: nothing drawn, the cursor alone" {
