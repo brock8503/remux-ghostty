@@ -2276,6 +2276,25 @@ GHOSTTY_API ghostty_terminal_surface_input_result_e
 ghostty_terminal_surface_read_viewport_rows(
     ghostty_terminal_surface_t,
     ghostty_text_s*);
+// Copies count rows of the active screen as plain text, from row first_row
+// counted from the top of the history, as the scroll offset counts the
+// viewport's top (ghostty_terminal_surface_scrollbar_s.offset, or a frame's
+// remuxFrameRows scroll_offset), through the terminal-surface allocator, in the
+// format of ghostty_terminal_surface_read_viewport_rows: one line per whole
+// row, rows at the end that hold no written cells left out. A range past the
+// screen's end gives the rows there are, and one starting past it none. Rows
+// dropped off the top of a full scrollback move the numbering up while the
+// total stays, so a row read after that isn't the row of that number before
+// it. count is at most 512: more is INVALID_INPUT. SENT means out contains
+// owned text; release it exactly once with terminal_surface_free_text.
+// CONSUMED_NO_OUTPUT means the program is inside a synchronized update and the
+// rows are half drawn. For tests and diagnostics.
+GHOSTTY_API ghostty_terminal_surface_input_result_e
+ghostty_terminal_surface_read_screen_rows(
+    ghostty_terminal_surface_t,
+    uint64_t first_row,
+    uint32_t count,
+    ghostty_text_s*);
 GHOSTTY_API ghostty_terminal_surface_input_result_e
 ghostty_terminal_surface_free_text(
     ghostty_terminal_surface_t,

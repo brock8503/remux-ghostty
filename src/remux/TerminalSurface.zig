@@ -1953,6 +1953,45 @@ pub fn viewportRows(self: *TerminalSurface) ViewportRowsError![:0]const u8 {
     return builder.toOwnedSliceSentinel(0);
 }
 
+pub const ScreenRowsError = error{ MidUpdate, OutOfMemory, TooManyRows };
+
+/// The most rows one `screenRows` copies, so a call holds Shared.mutex briefly and allocates a bounded copy.
+pub const max_screen_rows: u32 = 512;
+
+/// Copy `count` rows of the active screen as plain text, from row `first_row` counted from the top of the history
+/// (`first_row` as `terminal.Scrollbar.offset` counts a viewport's top), while holding Shared.mutex: in the format of
+/// `viewportRows`, one line per whole row, rows at the end with no written cells left out. A range past the screen's
+/// end gives the rows there are, and one starting past it none. Rows dropped off the top of a full scrollback move the
+/// numbering up while the total stays. Over `max_screen_rows` rows is TooManyRows; inside a synchronized update
+/// (mode 2026), MidUpdate. The caller owns the returned sentinel slice and releases it through freeSelectedText.
+pub fn screenRows(self: *TerminalSurface, first_row: u64, count: u32) ScreenRowsError![:0]const u8 {
+    if (count > max_screen_rows) return error.TooManyRows;
+    self.shared.mutex.lockUncancelable(global.io());
+    defer self.shared.mutex.unlock(global.io());
+    const term = &self.shared.terminal;
+    if (term.modes.get(.synchronized_output)) return error.MidUpdate;
+    const pages = &term.screens.active.pages;
+    var builder: std.Io.Writer.Allocating = .init(self.alloc);
+    defer builder.deinit();
+    const max_y = std.math.maxInt(u32);
+    if (count > 0 and first_row <= max_y) top: {
+        const top_left = pages.pin(.{ .screen = .{ .y = @intCast(first_row) } }) orelse break :top;
+        const last_row = first_row + count - 1;
+        const last = if (last_row <= max_y) pages.pin(.{ .screen = .{ .y = @intCast(last_row) } }) else null;
+        var bottom_right = last orelse pages.getBottomRight(.screen) orelse break :top;
+        bottom_right.x = bottom_right.node.cols() - 1;
+        var formatter: terminal.formatter.PageListFormatter = .init(pages, .{
+            .emit = .plain,
+            .unwrap = false,
+            .trim = false,
+        });
+        formatter.top_left = top_left;
+        formatter.bottom_right = bottom_right;
+        formatter.format(&builder.writer) catch return error.OutOfMemory;
+    }
+    return builder.toOwnedSliceSentinel(0);
+}
+
 /// Filter modifiers for native text translation. The original modifiers must
 /// still be passed to `key` so terminal encoding can apply Alt semantics.
 pub fn keyTranslationMods(
@@ -3279,6 +3318,59 @@ test "terminal surface viewport rows are one line per row of the active screen" 
     const complete = try surface.viewportRows();
     defer surface.freeSelectedText(complete);
     try testing.expectEqualStrings("half\nalt", complete);
+}
+
+test "terminal surface screen rows read by row from the history's top, as a frame's scroll offset counts" {
+    const testing = std.testing;
+    const shared = try Shared.init(testing.io, testing.allocator, .{
+        .cols = 8,
+        .rows = 3,
+    });
+    defer shared.release();
+    var surface = testSurface(testing.allocator, shared, null);
+
+    testFeed(shared, "l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5");
+    // The viewport at the bottom, by its own scroll offset, reads as the viewport does.
+    shared.mutex.lockUncancelable(global.io());
+    const scrollbar = shared.terminal.screens.active.pages.scrollbar();
+    shared.mutex.unlock(global.io());
+    try testing.expectEqual(@as(usize, 3), scrollbar.offset);
+    const by_offset = try surface.screenRows(scrollbar.offset, @intCast(scrollbar.len));
+    defer surface.freeSelectedText(by_offset);
+    const viewport = try surface.viewportRows();
+    defer surface.freeSelectedText(viewport);
+    try testing.expectEqualStrings(viewport, by_offset);
+    try testing.expectEqualStrings("l3\nl4\nl5", by_offset);
+
+    // From the history into the active area.
+    const across = try surface.screenRows(1, 4);
+    defer surface.freeSelectedText(across);
+    try testing.expectEqualStrings("l1\nl2\nl3\nl4", across);
+
+    // Past the end: the rows there are, or none.
+    const past = try surface.screenRows(4, 10);
+    defer surface.freeSelectedText(past);
+    try testing.expectEqualStrings("l4\nl5", past);
+    const none = try surface.screenRows(100, 3);
+    defer surface.freeSelectedText(none);
+    try testing.expectEqualStrings("", none);
+    const huge = try surface.screenRows(std.math.maxInt(u64), 3);
+    defer surface.freeSelectedText(huge);
+    try testing.expectEqualStrings("", huge);
+
+    // The cap.
+    try testing.expectError(error.TooManyRows, surface.screenRows(0, max_screen_rows + 1));
+    const capped = try surface.screenRows(0, max_screen_rows);
+    defer surface.freeSelectedText(capped);
+    try testing.expectEqualStrings("l0\nl1\nl2\nl3\nl4\nl5", capped);
+
+    // Inside a synchronized update the rows are half drawn.
+    testFeed(shared, "\x1b[?2026h\x1b[1;1Hhalf");
+    try testing.expectError(error.MidUpdate, surface.screenRows(0, 3));
+    testFeed(shared, "\x1b[?2026l");
+    const complete = try surface.screenRows(3, 1);
+    defer surface.freeSelectedText(complete);
+    try testing.expectEqualStrings("half", complete);
 }
 
 test "terminal surface link selection preserves no-match and target ownership" {
