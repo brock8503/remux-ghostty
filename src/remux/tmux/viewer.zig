@@ -2100,6 +2100,7 @@ pub const Viewer = struct {
                 if (!self.panes.contains(kv.key_ptr.*)) try added.append(self.alloc, kv.key_ptr.*);
             }
         }
+        shownPanesFirst(windows, added.items);
         try self.queueHydrationGroup(&panes, added.items);
 
         // Transfer only the bounded UTF-8 suffixes that belong to newly
@@ -2140,6 +2141,33 @@ pub const Viewer = struct {
             self.panes.deinit(self.alloc);
             self.panes = panes;
         }
+    }
+
+    /// Orders `pane_ids` for hydration: the current window's active pane,
+    /// the pane shown first at an attach, then that window's other panes,
+    /// then the rest, each keeping tmux's order. tmux answers a group's
+    /// captures in turn, so in tmux's order the shown pane waited behind every
+    /// pane listed before it.
+    fn shownPanesFirst(windows: []const Window, pane_ids: []usize) void {
+        const shown: ?*const Window = for (windows) |*window| {
+            if (window.is_active) break window;
+        } else null;
+        const window = shown orelse return;
+        const Rank = struct {
+            window: *const Window,
+
+            fn of(self: @This(), id: usize) u2 {
+                if (id == self.window.active_pane_id) return 0;
+                if (layoutContains(self.window.layout, id)) return 1;
+                return 2;
+            }
+
+            fn lessThan(self: @This(), a: usize, b: usize) bool {
+                return self.of(a) < self.of(b);
+            }
+        };
+        // Stable, so panes of the same rank keep tmux's order.
+        std.sort.insertion(usize, pane_ids, Rank{ .window = window }, Rank.lessThan);
     }
 
     /// Live mirrors whose size differs from tmux's layout were resized by
@@ -4973,6 +5001,50 @@ test "pause during initial hydration is continued once shown" {
     const resumed = testCommandIndex(switched, "refresh-client -A '%2:continue'").?;
     const paused = testCommandIndex(switched, "refresh-client -A '%2:pause'").?;
     try testing.expect(resumed < paused);
+}
+
+test "initial hydration captures the shown pane first, then its window, then the rest" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    _ = viewer.next(.handshake_ok);
+    _ = viewer.next(.{ .tmux = .{ .session_changed = .{ .id = 1, .name = "s" } } });
+    _ = testComplete(&viewer, "3.5a");
+    // The current window is @2, split, with %3 its active pane; tmux lists
+    // @1's pane, then @2's, then @3's.
+    var members: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (members.items) |member| testing.allocator.free(member);
+        members.deinit(testing.allocator);
+    }
+    // Each reply's actions last only until the next one: their members are
+    // copied at once.
+    for ([_][]const u8{
+        "$1 @1 0 %1 20 10 9ede,20x10,0,0,1 9ede,20x10,0,0,1 a\n" ++
+            "$1 @2 1 %3 20 10 f447,20x10,0,0{10x10,0,0,2,9x10,11,0,3} f447,20x10,0,0{10x10,0,0,2,9x10,11,0,3} b\n" ++
+            "$1 @3 0 %4 20 10 9ee1,20x10,0,0,4 9ee1,20x10,0,0,4 c",
+        "", // pause-after
+    }) |reply| for (testComplete(&viewer, reply)) |action| switch (action) {
+        .command => |group| for (group.members) |member| {
+            try members.append(testing.allocator, try testing.allocator.dupe(u8, member));
+        },
+        else => {},
+    };
+
+    // Each pane's captures, in the order they're sent.
+    var order: std.ArrayList(usize) = .empty;
+    defer order.deinit(testing.allocator);
+    var captures = [_]usize{0} ** 5;
+    for (members.items) |member| {
+        if (!std.mem.startsWith(u8, member, "capture-pane ")) continue;
+        const at = std.mem.lastIndexOf(u8, member, "-t %").?;
+        const id = try std.fmt.parseInt(usize, member[at + 4 ..], 10);
+        if (captures[id] == 0) try order.append(testing.allocator, id);
+        captures[id] += 1;
+    }
+    try testing.expectEqualSlices(usize, &.{ 3, 2, 1, 4 }, order.items);
+    // Nothing is dropped: every pane gets the same captures.
+    for (captures[1..]) |count| try testing.expectEqual(captures[1], count);
+    try testing.expect(captures[1] > 0);
 }
 
 test "minimum tmux version" {
