@@ -10,6 +10,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Terminal = @import("../terminal/Terminal.zig");
 const predict = @import("predict.zig");
+const FollowLimit = @import("follow_limit.zig");
 
 alloc: Allocator,
 ref_count: std.atomic.Value(usize),
@@ -19,6 +20,8 @@ terminal: Terminal,
 /// Typed text guessed onto the terminal before its echo arrives, drawn over
 /// it by the renderer. Guarded by `mutex` like the terminal.
 prediction: predict.Overlay = .{},
+/// The row the viewport stops at rather than follow the bottom past it (`FollowLimit`). Guarded by `mutex`.
+follow_limit: FollowLimit = .{},
 
 pub const ClaimRendererError = error{RendererAlreadyClaimed};
 

@@ -32,6 +32,8 @@ pub const Options = struct {
     mutex: *std.Io.Mutex,
     /// Guarded by `mutex`, like the terminal. See `renderer.State`.
     prediction: ?*const @import("predict.zig").Overlay = null,
+    /// Guarded by `mutex`. See `renderer.State`.
+    follow_limit: ?*@import("follow_limit.zig") = null,
     prepared_layout: *PreparedLayout,
     size: *rendererpkg.Size,
     event_sink: rendererpkg.EventSink,
@@ -126,6 +128,7 @@ pub fn init(self: *Runtime, opts: Options) !font.Metrics {
         .terminal = opts.terminal,
         .mutex = opts.mutex,
         .remux_prediction = opts.prediction,
+        .remux_follow_limit = opts.follow_limit,
     };
     self.thread = try rendererpkg.Thread.init(
         opts.alloc,

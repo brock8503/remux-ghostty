@@ -647,6 +647,22 @@ pub const CAPI = if (apprt.runtime == apprt.embedded) struct {
         return .ok;
     }
 
+    export fn ghostty_terminal_surface_set_follow_limit(
+        surface: ?*Surface,
+        enabled: bool,
+        row: u64,
+        out_set: ?*bool,
+    ) Result {
+        const value = surface orelse return .invalid_input;
+        const out = out_set orelse return .invalid_input;
+        const row_value: ?usize = if (enabled) (scrollRow(row) orelse return .invalid_input) else null;
+        out.* = value.core.setFollowLimit(row_value) catch |err| {
+            out.* = false;
+            return operationError("set follow limit", err);
+        };
+        return .ok;
+    }
+
     export fn ghostty_terminal_surface_selection_snapshot(
         surface: ?*Surface,
         out_ptr: ?*SelectionSnapshot,

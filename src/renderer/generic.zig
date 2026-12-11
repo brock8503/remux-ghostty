@@ -1693,6 +1693,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     scroll_cell_offset = 0;
                 }
 
+                // Remux: output that took the bottom's top row past the
+                // embedder's follow limit stops the viewport at the limit's
+                // row, so this frame is drawn there rather than at the bottom.
+                if (state.remux_follow_limit) |limit| {
+                    if (limit.apply(state.terminal)) {
+                        state.scroll_cell_offset = 0;
+                        scroll_cell_offset = 0;
+                    }
+                }
+
                 // Get our scrollbar out of the terminal. PageList caches this
                 // geometry, and RenderState reuses it below when it needs to
                 // bound the optional extra row.

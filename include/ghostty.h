@@ -2010,6 +2010,22 @@ ghostty_terminal_surface_scroll_to_position(
     double,
     ghostty_terminal_surface_interaction_state_s*);
 
+// Sets the row the viewport stops at instead of following the bottom past
+// it, in the row space of the scrollbar's offset, or clears it when enabled
+// is false. While the primary screen's viewport follows its bottom, output
+// that takes the bottom's top row past the limit's row stops the viewport
+// there, under the terminal's lock, before the renderer draws it; the limit
+// is then used up and the viewport keeps that row as output comes. The
+// limit tracks its row's text as history moves, and goes if that row leaves
+// the history. Scrolling to a position, typing, pasting and a scroll gesture
+// clear it. *out_set is true when a limit is set: never on the alternate
+// screen, nor for a row past the screen's end. Doesn't wake the renderer.
+GHOSTTY_API ghostty_terminal_surface_result_e
+ghostty_terminal_surface_set_follow_limit(ghostty_terminal_surface_t,
+                                          bool,
+                                          uint64_t,
+                                          bool*);
+
 // Returns the current canonical selection and endpoint geometry without
 // changing terminal state or waking the renderer.
 GHOSTTY_API ghostty_terminal_surface_result_e

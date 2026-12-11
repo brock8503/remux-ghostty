@@ -10,6 +10,7 @@ const terminalpkg = @import("../terminal/main.zig");
 const inputpkg = @import("../input.zig");
 const renderer = @import("../renderer.zig");
 const remux_predict = @import("../remux/predict.zig");
+const RemuxFollowLimit = @import("../remux/follow_limit.zig");
 
 /// The mutex that must be held while reading any of the data in the
 /// members of this state. Note that the state itself is NOT protected
@@ -33,6 +34,10 @@ preedit: ?Preedit = null,
 /// Remux: typed text guessed onto the terminal before its echo arrives
 /// (`remux/predict.zig`), drawn over the cells it covers. Read under `mutex`.
 remux_prediction: ?*const remux_predict.Overlay = null,
+
+/// Remux: the row the viewport stops at rather than follow the bottom past it
+/// (`remux/follow_limit.zig`), applied as a frame is taken. Read under `mutex`.
+remux_follow_limit: ?*RemuxFollowLimit = null,
 
 /// Mouse state. This only contains state relevant to what renderers
 /// need about the mouse.

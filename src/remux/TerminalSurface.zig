@@ -253,6 +253,7 @@ pub fn init(self: *TerminalSurface, opts: Options) !font.Metrics {
         .terminal = &shared.terminal,
         .mutex = &shared.mutex,
         .prediction = &shared.prediction,
+        .follow_limit = &shared.follow_limit,
         .prepared_layout = opts.prepared_layout,
         .size = &self.size,
         .event_sink = opts.event_sink,
@@ -325,6 +326,8 @@ fn deinitInteraction(self: *TerminalSurface) void {
     self.shared.mutex.lockUncancelable(global.io());
     self.interaction.gesture.deinit(&self.shared.terminal);
     self.interaction = .{};
+    // The limit was this surface's: a terminal outliving it, shown by another, follows its bottom.
+    self.shared.follow_limit.clear(&self.shared.terminal);
     self.shared.mutex.unlock(global.io());
 }
 
@@ -841,6 +844,8 @@ pub fn scrollToPosition(
     std.debug.assert(std.math.isFinite(cell_offset));
 
     self.shared.mutex.lockUncancelable(global.io());
+    // The embedder moves the viewport itself: a follow limit set for the place it showed goes.
+    self.shared.follow_limit.clear(&self.shared.terminal);
     const before = self.normalizeAndSnapshotInteractionLocked();
     const max_row = scrollbarMaxRow(before.scrollbar);
     const position = normalizeScrollPosition(row, cell_offset, max_row);
@@ -858,10 +863,22 @@ pub fn scrollToPosition(
     if (row_changed or fraction_changed) try self.terminalChanged();
 }
 
+/// Sets the row the viewport stops at rather than follow the bottom past it, counted as a scrollbar's offset counts,
+/// or clears it for null (`remux/follow_limit.zig`). The limit is used once, and goes when the viewport is moved
+/// any other way first. True when a limit is set. Nothing is drawn differently until output takes the bottom past
+/// the row, so this doesn't wake the renderer.
+pub fn setFollowLimit(self: *TerminalSurface, row: ?usize) !bool {
+    self.shared.mutex.lockUncancelable(global.io());
+    defer self.shared.mutex.unlock(global.io());
+    return try self.shared.follow_limit.set(&self.shared.terminal, row);
+}
+
 fn normalizeAndSnapshotInteractionLocked(
     self: *TerminalSurface,
 ) InteractionState {
     const term = &self.shared.terminal;
+    // A follow limit output went past stops the viewport for this read as for the next frame.
+    if (self.shared.follow_limit.apply(term)) self.runtime.state.scroll_cell_offset = 0;
     const screen = term.screens.active;
     const scrollbar = screen.pages.scrollbar();
     const max_row = if (scrollbar.total > scrollbar.len)
@@ -1648,6 +1665,7 @@ fn scrollWithPointer(
                     .cell_offset = 0,
                 });
                 const terminal_delta = -y.delta;
+                self.shared.follow_limit.clear(term);
                 if ((terminal_delta < 0 and scrollbar.offset > 0) or
                     (terminal_delta > 0 and scrollbar.offset < max_offset))
                 {
@@ -2230,6 +2248,7 @@ fn acceptedTyping(
         changed = true;
     }
     if (self.scroll_to_bottom_on_keystroke) {
+        self.shared.follow_limit.clear(&self.shared.terminal);
         if (!screen.viewportIsBottom()) {
             self.shared.terminal.scrollViewport(.bottom);
             changed = true;
@@ -2247,6 +2266,7 @@ fn acceptedTyping(
 fn acceptedPaste(self: *TerminalSurface) void {
     var changed = false;
     self.shared.mutex.lockUncancelable(global.io());
+    self.shared.follow_limit.clear(&self.shared.terminal);
     if (!self.shared.terminal.screens.active.viewportIsBottom()) {
         self.shared.terminal.scrollViewport(.bottom);
         changed = true;
@@ -4568,4 +4588,31 @@ test "remux: image_at in the top overscan rows hits history, not grid row 0" {
     image = (try surface.imageAt(testing.allocator, 5, 25)).?;
     try testing.expectEqualSlices(u8, &px, image.rgba);
     testing.allocator.free(image.rgba);
+}
+
+test "terminal surface follow limit stops the viewport for a read, and a scroll to a position clears it" {
+    const testing = std.testing;
+    const shared = try Shared.init(testing.io, testing.allocator, .{
+        .cols = 10,
+        .rows = 3,
+        .max_scrollback_bytes = null,
+    });
+    defer shared.release();
+    var surface = testSurface(testing.allocator, shared, null);
+    defer surface.deinitInteraction();
+
+    testFeed(shared, "0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6");
+    const bottom = surface.interactionState().scrollbar.offset;
+    try testing.expect(try surface.setFollowLimit(bottom + 1));
+    testFeed(shared, "\r\n7\r\n8\r\n9");
+    var state = surface.interactionState();
+    try testing.expectEqual(bottom + 1, state.scrollbar.offset);
+    try testing.expectEqual(bottom + 3, state.scrollbar.total - state.scrollbar.len);
+
+    // Moved by the embedder, the viewport follows the bottom again with no limit left.
+    try testing.expect(try surface.setFollowLimit(bottom + 1));
+    try surface.scrollToPosition(bottom + 3, 0, &state);
+    testFeed(shared, "\r\na\r\nb");
+    state = surface.interactionState();
+    try testing.expectEqual(state.scrollbar.total - state.scrollbar.len, state.scrollbar.offset);
 }
