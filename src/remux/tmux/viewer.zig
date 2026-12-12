@@ -1800,8 +1800,14 @@ pub const Viewer = struct {
                 return self.defunct();
             },
 
-            // Another session unlinked a window that is still linked here.
-            .window_close => {},
+            // A window closed (tmux(1)). tmux 3.8 also sends this for
+            // move-window, where the window still exists, and for a window
+            // still linked into another session, so the window list is asked
+            // again rather than the window removed outright.
+            .window_close => |info| self.windowAdd(info.id) catch {
+                log.warn("failed to handle window close, becoming defunct", .{});
+                return self.defunct();
+            },
 
             // This session no longer links the window. Removing known state
             // is local and idempotent because duplicate notifications are
@@ -2036,8 +2042,8 @@ pub const Viewer = struct {
         window.visible_layout = visible_layout;
     }
 
-    /// When a window is added to the session, we need to refresh our window
-    /// list to get the new window's information.
+    /// When a window is added to the session, or one closes, we need to
+    /// refresh our window list to get the windows as they are now.
     fn windowAdd(
         self: *Viewer,
         window_id: usize,
@@ -6759,17 +6765,46 @@ test "invalid list-windows response fails without publishing topology" {
     try testing.expectEqualStrings("one", viewer.windows.items[1].name);
 }
 
-test "window_close from another session does not change current topology" {
+test "window_close lists the windows and the reply drops the closed one" {
     var viewer = try Viewer.init(testing.io, testing.allocator, .{});
     defer viewer.deinit();
     try seedWindowCloseTestViewer(&viewer);
 
-    const actions = viewer.next(.{ .tmux = .{ .window_close = .{ .id = 1 } } });
-    try testing.expectEqual(0, actions.len);
+    // tmux(1): %window-close means the window closed. tmux 3.8 also sends it
+    // for move-window, so the window list is asked again rather than the
+    // window removed outright.
+    var actions = viewer.next(.{ .tmux = .{ .window_close = .{ .id = 1 } } });
+    try testing.expectEqual(1, actions.len);
+    try testing.expect(actions[0] == .command);
+    var lists_windows = false;
+    for (actions[0].command.members) |m| {
+        if (std.mem.startsWith(u8, m, "list-windows")) lists_windows = true;
+    }
+    try testing.expect(lists_windows);
+    try testing.expectEqual(1, viewer.command_queue.len());
+    try testing.expectEqual(2, viewer.windows.items.len);
+
+    actions = viewer.next(.{ .tmux = .{ .block_end = testClientBlock(
+        \\$42 @0 1 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 zero
+    ) } });
+    try testing.expectEqual(1, viewer.windows.items.len);
+    try testing.expectEqualStrings("zero", viewer.windows.items[0].name);
+    try testing.expectEqual(1, viewer.panes.count());
+    try testing.expect(viewer.command_queue.empty());
+}
+
+test "window_close for a window still in the session keeps it" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try seedWindowCloseTestViewer(&viewer);
+
+    _ = viewer.next(.{ .tmux = .{ .window_close = .{ .id = 1 } } });
+    _ = viewer.next(.{ .tmux = .{ .block_end = testClientBlock(
+        \\$42 @0 1 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 zero
+        \\$42 @1 0 %1 83 44 b7de,83x44,0,0,1 b7de,83x44,0,0,1 one
+    ) } });
     try testing.expectEqual(2, viewer.windows.items.len);
     try testing.expectEqual(2, viewer.panes.count());
-    try testing.expectEqual(0, viewer.command_queue.len());
-    try testing.expectEqual(0, viewer.sent_command_count);
 }
 
 test "unlinked_window_close removes once without commands" {

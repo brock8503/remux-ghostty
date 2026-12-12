@@ -1129,7 +1129,7 @@ test "control client hydrates as one group and keeps later command independent" 
     try testing.expect(std.mem.endsWith(u8, outbound, "\nlist-windows -F '#{session_id} #{window_id} #{window_active} #{pane_id} #{window_width} #{window_height} #{window_layout} #{window_visible_layout} #{window_name}'\n"));
 }
 
-test "control client close notifications produce no outbound work" {
+test "control client window close lists windows and unlinked close writes nothing" {
     const testing = std.testing;
 
     var client = try ControlClient.init(testing.io, testing.allocator, .{});
@@ -1139,10 +1139,13 @@ test "control client close notifications produce no outbound work" {
     try openPaneTestClient(&client, &actions);
 
     try testing.expectEqualStrings("", client.outboundBytes());
+    // %window-close asks for the window list again; the window stays until
+    // the reply says it is gone (move-window also sends it).
     try client.feed("%window-close @0\n", &actions);
-    try testing.expectEqualStrings("", client.outboundBytes());
+    try testing.expect(std.mem.startsWith(u8, client.outboundBytes(), "list-windows"));
     try testing.expectEqual(1, client.viewer.windows.items.len);
     try testing.expectEqual(1, client.viewer.panes.count());
+    try client.consumeOutbound(client.outboundBytes().len);
 
     try client.feed(
         "%unlinked-window-close @0\n" ** 4,
