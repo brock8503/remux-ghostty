@@ -318,6 +318,10 @@ pub const Viewer = struct {
     /// A `hydration_recheck` is queued and hasn't been answered.
     hydration_recheck_queued: bool = false,
 
+    /// tmux was asked for `upload_pause_after_s` while a pane's kitty upload
+    /// is open (`flowControlForUploads`).
+    pause_after_raised: bool = false,
+
     /// Local echo prediction for typed keys (see `predict.zig`). The host
     /// turns it off with the user's setting and feeds the round trip it
     /// measures; below `predict.prediction_min_rtt_ms` nothing is guessed.
@@ -1299,6 +1303,40 @@ pub const Viewer = struct {
     /// shown pane is recaptured instead, and the held bytes are dropped.
     const snapshot_age_ms: u64 = 1500;
 
+    /// How far behind tmux lets a pane's output fall before it pauses the
+    /// pane (`pause-after`), dropping what it held. 10 s: a kitty picture of
+    /// a megabyte over a slow link can fall more than a couple of seconds
+    /// behind.
+    const pause_after_s: u16 = 10;
+
+    /// The `pause-after` age while a pane's kitty upload is open: tmux drops
+    /// a paused pane's output, and the rest of the picture with it, which no
+    /// recapture brings back. 300 s is as far as tmux lets a client fall
+    /// behind with no `pause-after` before it ends the client.
+    const upload_pause_after_s: u16 = 300;
+
+    /// Asks tmux for the `pause-after` age that suits the panes' uploads
+    /// when it changes: `upload_pause_after_s` while any pane's is open,
+    /// `pause_after_s` once none is. True when it queued the command.
+    fn flowControlForUploads(self: *Viewer) Allocator.Error!bool {
+        if (!self.isAtLeastTmux32()) return false;
+        var open = false;
+        for (self.panes.values()) |pane| {
+            if (pane.kitty.upload_open) open = true;
+        }
+        if (open == self.pause_after_raised) return false;
+        try self.queueCommands(&.{.{ .flow_control = if (open) upload_pause_after_s else pause_after_s }});
+        self.pause_after_raised = open;
+        return true;
+    }
+
+    /// Whether the pane's kitty upload is open, so the output carrying the
+    /// rest of it is applied however old it is.
+    fn uploadOpen(self: *const Viewer, pane_id: usize) bool {
+        const pane = self.panes.get(pane_id) orelse return false;
+        return pane.kitty.upload_open;
+    }
+
     /// The commands that start a recapture: a pause, whose reply sends the
     /// snapshot, or on tmux 3.1, which can't pause a pane, the snapshot
     /// itself.
@@ -1562,15 +1600,23 @@ pub const Viewer = struct {
         var left_alternate: ?PaneChange = null;
         var shown_stale = false;
         var snapshot = false;
+        // Output whose kitty upload opened or closed: its change, reported
+        // with the `pause-after` command that queued.
+        var upload_change: ?PaneChange = null;
+        var flow_changed = false;
         switch (n) {
             .output, .extended_output => output: {
                 // Output tmux held too long is old news on a shown pane: show
                 // the present screen instead of replaying the backlog. The
                 // snapshot holds these bytes, but the burst's scrolled-out
-                // rows are lost from the history.
+                // rows are lost from the history. The rest of an open kitty
+                // upload is applied all the same: the snapshot can't bring
+                // the picture back.
                 if (n == .extended_output) {
                     const e = n.extended_output;
-                    if (e.age_ms >= snapshot_age_ms and self.staleIfShownLive(e.pane_id)) {
+                    if (e.age_ms >= snapshot_age_ms and !self.uploadOpen(e.pane_id) and
+                        self.staleIfShownLive(e.pane_id))
+                    {
                         snapshot = true;
                         break :output;
                     }
@@ -1587,9 +1633,15 @@ pub const Viewer = struct {
                     );
                     return self.defunct();
                 };
-                const changed = result orelse return &.{};
+                flow_changed = self.flowControlForUploads() catch return self.defunct();
+                const changed = result orelse {
+                    if (!flow_changed) return &.{};
+                    break :output;
+                };
                 if (!changed.recapture) {
-                    return self.singleAction(.{ .pane_changed = changed.change });
+                    if (!flow_changed) return self.singleAction(.{ .pane_changed = changed.change });
+                    upload_change = changed.change;
+                    break :output;
                 }
                 left_alternate = changed.change;
             },
@@ -1597,11 +1649,15 @@ pub const Viewer = struct {
             // answered by its command's reply, not by these.
             // A paused pane's mirror falls behind tmux: a hidden one stays
             // paused until it's shown, and a shown one is recaptured now.
+            // tmux dropped the rest of a kitty upload in flight.
             .pause => |id| {
                 const pane = self.panes.get(id) orelse return &.{};
                 pane.flow_paused = true;
-                if (!self.fellBehind(id)) return &.{};
-                snapshot = true;
+                pane.kitty.cut(pane.terminal_owner.terminal.gpa());
+                flow_changed = self.flowControlForUploads() catch return self.defunct();
+                if (self.fellBehind(id)) {
+                    snapshot = true;
+                } else if (!flow_changed) return &.{};
             },
             .@"continue" => |id| {
                 if (self.panes.get(id)) |pane| pane.flow_paused = false;
@@ -1660,8 +1716,8 @@ pub const Viewer = struct {
         // A pane left the alternate screen after a resize, a window with
         // out-of-date panes became visible, or a shown pane fell behind:
         // recapture them.
-        if (left_alternate != null or shown_stale or snapshot) {
-            const action: ?Action = if (left_alternate) |change|
+        if (left_alternate != null or shown_stale or snapshot or flow_changed) {
+            const action: ?Action = if (left_alternate orelse upload_change) |change|
                 .{ .pane_changed = change }
             else if (shown_stale)
                 .{ .windows = self.windows.items }
@@ -1672,7 +1728,9 @@ pub const Viewer = struct {
                 defer self.action_arena = arena.state;
                 actions.append(arena.allocator(), a) catch return self.defunct();
             }
-            self.recaptureStaleShownPanes() catch return self.defunct();
+            if (left_alternate != null or shown_stale or snapshot) {
+                self.recaptureStaleShownPanes() catch return self.defunct();
+            }
             self.appendQueuedCommandActions(&actions) catch return self.defunct();
             return actions.items;
         }
@@ -2689,10 +2747,13 @@ pub const Viewer = struct {
             .tmux_version => {
                 if (try self.receivedTmuxVersion(content)) |reason| return reason;
 
-                // Ask tmux to pause a pane whose output the client is two
-                // seconds behind, rather than buffering it for a link that
-                // can't keep up. `refresh-client -f` exists from tmux 3.2.
-                if (self.isAtLeastTmux32()) try self.queueCommands(&.{.flow_control});
+                // Ask tmux to pause a pane whose output the client is
+                // `pause_after_s` behind, rather than buffering it for a link
+                // that can't keep up. `refresh-client -f` exists from tmux 3.2.
+                if (self.isAtLeastTmux32()) {
+                    try self.queueCommands(&.{.{ .flow_control = pause_after_s }});
+                    self.pause_after_raised = false;
+                }
             },
 
             .flow_control => {},
@@ -4066,11 +4127,10 @@ const Command = union(enum) {
     /// Get the tmux server version.
     tmux_version,
 
-    /// Have tmux pause panes the client falls behind on (`pause-after`).
-    /// The age is 10 s: tmux drops a paused pane's output, and a kitty
-    /// picture of a megabyte over a slow link can fall more than a couple
-    /// of seconds behind, which cut it and left only its placeholders.
-    flow_control,
+    /// Have tmux pause panes the client falls this many seconds behind on
+    /// (`pause-after`): `Viewer.pause_after_s`, or while a kitty upload is
+    /// open `Viewer.upload_pause_after_s`.
+    flow_control: u16,
 
     /// Report the initial control-client grid before querying topology.
     client_size: Viewer.ClientSize,
@@ -4244,7 +4304,7 @@ const Command = union(enum) {
                 .{comptime Format.tmux_version.comptimeFormat()},
             )),
 
-            .flow_control => try writer.writeAll("refresh-client -f pause-after=10"),
+            .flow_control => |age| try writer.print("refresh-client -f pause-after={d}", .{age}),
 
             .client_size, .resize_client => |client_size| try writer.print(
                 "refresh-client -C {d}x{d}",
@@ -4927,6 +4987,125 @@ test "fresh extended output is applied" {
     const contents = try shown.terminal_owner.terminal.plainString(testing.allocator);
     defer testing.allocator.free(contents);
     try testing.expectEqualStrings("shown!", contents);
+}
+
+/// One chunk of a kitty upload as kitty-img sends it: its own passthrough.
+fn testKittyChunk(comptime command: []const u8) [command.len + 16]u8 {
+    return ("\x1bPtmux;\x1b\x1b_G" ++ command ++ "\x1b\x1b\\\x1b\\").*;
+}
+
+fn testHasPaneChange(actions: []const Viewer.Action, pane_id: usize) bool {
+    for (actions) |action| switch (action) {
+        .pane_changed => |change| if (change.pane_id == pane_id) return true,
+        else => {},
+    };
+    return false;
+}
+
+test "an open kitty upload lets its pane fall 300 s behind before tmux pauses it" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+
+    var first = testKittyChunk("a=T,U=1,i=7,q=2,f=24,s=3,v=1,m=1;AAAA");
+    const opened = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 2, .data = &first } } });
+    try testing.expect(testCommandWith(opened, "refresh-client -f pause-after=300") != null);
+    try testing.expect(testHasPaneChange(opened, 2));
+
+    var middle = testKittyChunk("m=1;AAAA");
+    try expectNoCommand(viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 2, .data = &middle } } }));
+
+    var last = testKittyChunk("m=0;AAAA");
+    const closed = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 2, .data = &last } } });
+    try testing.expect(testCommandWith(closed, "refresh-client -f pause-after=10") != null);
+    try testing.expect(testHasPaneChange(closed, 2));
+    try testing.expect(viewer.panes.get(2).?.terminal_owner.terminal.screens.active.kitty_images.images.get(7) != null);
+    try testing.expect(viewer.state != .defunct);
+}
+
+test "the pause-after age comes back only when every pane's upload has ended" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+
+    var first = testKittyChunk("a=T,U=1,i=7,q=2,f=24,s=2,v=1,m=1;AAAA");
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &first } } });
+    var other = testKittyChunk("a=T,U=1,i=8,q=2,f=24,s=2,v=1,m=1;AAAA");
+    try expectNoCommand(viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 2, .data = &other } } }));
+
+    var last = testKittyChunk("m=0;AAAA");
+    try expectNoCommand(viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &last } } }));
+    var other_last = testKittyChunk("m=0;AAAA");
+    const closed = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 2, .data = &other_last } } });
+    try testing.expect(testCommandWith(closed, "refresh-client -f pause-after=10") != null);
+}
+
+test "a pause in the middle of an upload ends it and brings the pause-after age back" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const hidden = viewer.panes.get(2).?;
+
+    var first = testKittyChunk("a=T,U=1,i=7,q=2,f=24,s=2,v=1,m=1;AAAA");
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 2, .data = &first } } });
+
+    // tmux dropped the rest of the upload; the hidden pane stays paused until it's shown.
+    const paused = viewer.next(.{ .tmux = .{ .pause = 2 } });
+    try testing.expect(testCommandWith(paused, "refresh-client -f pause-after=10") != null);
+    try testing.expect(testCommandWith(paused, "refresh-client -A '%2:continue'") == null);
+    try testing.expect(hidden.flow_paused and hidden.stale);
+    try testing.expect(!hidden.kitty.upload_open);
+    try testing.expect(viewer.state != .defunct);
+}
+
+test "a pause of a shown pane in the middle of an upload recaptures it too" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+
+    var first = testKittyChunk("a=T,U=1,i=7,q=2,f=24,s=2,v=1,m=1;AAAA");
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &first } } });
+
+    const paused = viewer.next(.{ .tmux = .{ .pause = 1 } });
+    try testing.expect(testCommandWith(paused, "refresh-client -f pause-after=10") != null);
+    try testing.expect(testCommandWith(paused, "refresh-client -A '%1:pause'") != null);
+}
+
+test "old extended output in the middle of an upload is applied, not dropped for a snapshot" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const shown = viewer.panes.get(1).?;
+
+    var first = testKittyChunk("a=T,U=1,i=7,q=2,f=24,s=2,v=1,m=1;AAAA");
+    _ = viewer.next(.{ .tmux = .{ .extended_output = .{ .pane_id = 1, .age_ms = 200, .data = &first } } });
+    var last = testKittyChunk("m=0;AAAA");
+    const actions = viewer.next(.{ .tmux = .{ .extended_output = .{
+        .pane_id = 1,
+        .age_ms = 12_000,
+        .data = &last,
+    } } });
+    try testing.expect(testCommandWith(actions, "refresh-client -A '%1:pause'") == null);
+    try testing.expectEqual(Viewer.Pane.Phase.live, shown.phase);
+    try testing.expect(shown.terminal_owner.terminal.screens.active.kitty_images.images.get(7) != null);
+
+    // Once it has ended, old output is a snapshot's again.
+    var backlog = "backlog".*;
+    const after = viewer.next(.{ .tmux = .{ .extended_output = .{ .pane_id = 1, .age_ms = 1600, .data = &backlog } } });
+    try testing.expect(testCommandWith(after, "refresh-client -A '%1:pause'") != null);
+}
+
+test "an upload asks tmux 3.1 for no pause-after age" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    testing.allocator.free(viewer.tmux_version);
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.1c");
+
+    var first = testKittyChunk("a=T,U=1,i=7,q=2,f=24,s=2,v=1,m=1;AAAA");
+    const opened = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 2, .data = &first } } });
+    try expectNoCommand(opened);
+    try testing.expect(testHasPaneChange(opened, 2));
 }
 
 test "reattach clears pause state" {

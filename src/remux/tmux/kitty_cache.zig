@@ -28,6 +28,10 @@ pub const Cache = struct {
     pending: ?Entry = null,
     /// Bytes kept, across `entries`.
     total: usize = 0,
+    /// A chunked upload has begun (`m=1`) and its last chunk hasn't come,
+    /// whether or not it's kept: the viewer keeps tmux from pausing the pane
+    /// meanwhile.
+    upload_open: bool = false,
 
     /// The most bytes a pane keeps; the oldest uploads go first.
     pub const limit: usize = 32 * 1024 * 1024;
@@ -57,6 +61,7 @@ pub const Cache = struct {
     /// or without a payload. Anything else is ignored.
     pub fn note(self: *Cache, alloc: Allocator, command: []const u8) Allocator.Error!void {
         const parsed = Command.parse(command) orelse return;
+        self.upload_open = parsed.more;
         switch (parsed.action) {
             'd' => return self.delete(alloc, parsed),
             't', 'T' => {},
@@ -79,6 +84,15 @@ pub const Cache = struct {
         try appendQuiet(alloc, &entry.data, command, parsed);
         self.pending = entry;
         if (!parsed.more) try self.complete(alloc);
+    }
+
+    /// The rest of the upload in flight won't come: tmux dropped it.
+    pub fn cut(self: *Cache, alloc: Allocator) void {
+        if (self.pending) |*pending| {
+            pending.deinit(alloc);
+            self.pending = null;
+        }
+        self.upload_open = false;
     }
 
     /// The kept uploads, oldest first, to send to the terminal again.
@@ -243,6 +257,33 @@ test "an upload cut off by another is dropped" {
     try cache.note(testing.allocator, "\x1b_Ga=T,U=1,i=9;CCCC\x1b\\");
     try testing.expectEqual(@as(usize, 1), cache.count());
     try testing.expectEqual(@as(u32, 9), cache.entries.items[0].id);
+}
+
+test "an upload is open from its first chunk until its last" {
+    var cache: Cache = .{};
+    defer cache.deinit(testing.allocator);
+    try testing.expect(!cache.upload_open);
+    try cache.note(testing.allocator, "\x1b_Ga=T,U=1,i=7,f=100,m=1;AAAA\x1b\\");
+    try testing.expect(cache.upload_open);
+    try cache.note(testing.allocator, "\x1b_Gm=1;BBBB\x1b\\");
+    try testing.expect(cache.upload_open);
+    try cache.note(testing.allocator, "\x1b_Gm=0;CCCC\x1b\\");
+    try testing.expect(!cache.upload_open);
+
+    // One placed at the cursor isn't kept, but it's open all the same.
+    try cache.note(testing.allocator, "\x1b_Ga=T,i=3,m=1;AAAA\x1b\\");
+    try testing.expect(cache.upload_open);
+}
+
+test "an upload cut short is no longer open and isn't kept" {
+    var cache: Cache = .{};
+    defer cache.deinit(testing.allocator);
+    try cache.note(testing.allocator, "\x1b_Ga=T,U=1,i=7,f=100,m=1;AAAA\x1b\\");
+    cache.cut(testing.allocator);
+    try testing.expect(!cache.upload_open);
+    // A last chunk that comes anyway completes nothing.
+    try cache.note(testing.allocator, "\x1b_Gm=0;CCCC\x1b\\");
+    try testing.expectEqual(@as(usize, 0), cache.count());
 }
 
 test "adopting another cache takes its uploads" {
