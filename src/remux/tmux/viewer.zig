@@ -8,6 +8,8 @@ const CircBuf = @import("../../datastruct/main.zig").CircBuf;
 const CursorStyle = @import("../../terminal/cursor.zig").Style;
 const Hyperlink = @import("../../terminal/hyperlink.zig").Hyperlink;
 const Screen = @import("../../terminal/Screen.zig");
+const Selection = @import("../../terminal/Selection.zig");
+const formatter = @import("../../terminal/formatter.zig");
 const ScreenSet = @import("../../terminal/ScreenSet.zig");
 const Style = @import("../../terminal/style.zig").Style;
 const SharedTerminal = @import("../Shared.zig");
@@ -640,6 +642,19 @@ pub const Viewer = struct {
         /// alternate screen, so the pane is recaptured then.
         primary_stale: bool = false,
 
+        /// Stale only because a resize or a layout change resized it: its
+        /// own history still holds, so its recapture can take the screens
+        /// first and tmux's history after. Any other cause clears it.
+        resize_stale: bool = false,
+
+        /// The recapture in progress takes only the screens and keeps the
+        /// pane's own history.
+        recapture_screen_first: bool = false,
+
+        /// A capture of tmux's history alone, without a pause, follows a
+        /// screen-first recapture to replace the pane's own history.
+        history_refill_pending: bool = false,
+
         /// Rows of tmux's normal screen in the last snapshot taken while the
         /// alternate screen was active: the height tmux keeps it at until
         /// the program leaves.
@@ -1090,13 +1105,45 @@ pub const Viewer = struct {
         self.action_arena.promote(self.alloc).deinit();
     }
 
+    pub const RefreshOptions = struct {
+        /// Take the pane's screens first, keeping its own history, and
+        /// tmux's history after without holding the pane: for a pane whose
+        /// history still holds, as one a pane switch resized.
+        screen_first: bool = false,
+    };
+
     /// Rehydrate one live pane into its existing terminal. The caller owns
     /// tmux presentation policy and must enqueue any selection or layout
     /// command before this call. `submitter.submitPaneRefresh` is invoked
     /// synchronously after the pane enters the hydration barrier and must
     /// atomically enqueue the supplied semicolon-dependent command group.
     /// All access to Viewer and the submitter must be caller-serialized.
+    pub fn refreshPaneWith(
+        self: *Viewer,
+        pane_id: usize,
+        opts: RefreshOptions,
+        submitter: anytype,
+    ) !void {
+        // Not ready or unknown, the submit says which.
+        const pane = self.panes.get(pane_id) orelse return self.refreshPaneSubmit(pane_id, submitter);
+        if (self.state != .command_queue or pane.phase != .live) return self.refreshPaneSubmit(pane_id, submitter);
+        const prior = pane.recapture_screen_first;
+        pane.recapture_screen_first = opts.screen_first and screenFirstEligible(pane);
+        self.refreshPaneSubmit(pane_id, submitter) catch |err| {
+            pane.recapture_screen_first = prior;
+            return err;
+        };
+    }
+
     pub fn refreshPane(
+        self: *Viewer,
+        pane_id: usize,
+        submitter: anytype,
+    ) !void {
+        return self.refreshPaneWith(pane_id, .{}, submitter);
+    }
+
+    fn refreshPaneSubmit(
         self: *Viewer,
         pane_id: usize,
         submitter: anytype,
@@ -1142,6 +1189,8 @@ pub const Viewer = struct {
             pane.phase = prior.phase;
             pane.utf8_carry = prior.utf8_carry;
             pane.stale = prior.stale;
+            pane.resize_stale = prior.resize_stale;
+            pane.history_refill_pending = prior.history_refill_pending;
             return err;
         };
 
@@ -1362,9 +1411,32 @@ pub const Viewer = struct {
         pane.snapshot.deinit(self.alloc);
         pane.utf8_carry.clear();
         pane.stale = false;
+        pane.resize_stale = false;
+        // A refill still in flight answers for history this recapture
+        // replaces; its reply is dropped.
+        pane.history_refill_pending = false;
+    }
+
+    /// Whether the pane's own history can stand while its screens are
+    /// recaptured: it's on the normal screen and has history to keep.
+    fn screenFirstEligible(pane: *Pane) bool {
+        if (pane.active_screen != .primary or pane.primary_stale) return false;
+        const owner = pane.terminal_owner;
+        owner.mutex.lockUncancelable(owner.terminal.io());
+        defer owner.mutex.unlock(owner.terminal.io());
+        const t = &owner.terminal;
+        if (t.screens.active_key != .primary) return false;
+        return historyRowCount(t.screens.active) > 0;
+    }
+
+    fn historyRowCount(screen: *const Screen) usize {
+        const br = screen.pages.getBottomRight(.history) orelse return 0;
+        const pt = screen.pages.pointFromPin(.screen, br) orelse return 0;
+        return @as(usize, pt.screen.y) + 1;
     }
 
     fn queueRecapture(self: *Viewer, pane_id: usize, pane: *Pane) Allocator.Error!void {
+        pane.recapture_screen_first = pane.resize_stale and screenFirstEligible(pane);
         var storage: [recapture_command_capacity]Command = undefined;
         const commands = self.recaptureCommands(pane_id, pane, &storage);
         try self.command_queue.ensureUnusedCapacity(self.alloc, commands.len);
@@ -2247,6 +2319,7 @@ pub const Viewer = struct {
             const t = &owner.terminal;
             if (t.cols == pane.layout_cols and t.rows == pane.layout_rows) continue;
             try t.resize(self.alloc, .{ .cols = pane.layout_cols, .rows = pane.layout_rows, .cell_size_px = keptCellSize(t) });
+            pane.resize_stale = !pane.stale or pane.resize_stale;
             pane.stale = true;
             if (t.screens.active_key == .alternate) pane.primary_stale = true;
         }
@@ -2287,12 +2360,14 @@ pub const Viewer = struct {
         switch (pane.phase) {
             .live => {},
             .initial_hydrating => {
+                pane.resize_stale = false;
                 pane.stale = true;
                 return false;
             },
             else => return false,
         }
         if (!self.staleIfShownLive(pane_id)) {
+            pane.resize_stale = false;
             pane.stale = true;
             return false;
         }
@@ -2303,6 +2378,7 @@ pub const Viewer = struct {
         if (self.resize_inflight != null) return false;
         const pane = self.panes.get(pane_id) orelse return false;
         if (pane.phase != .live or !self.paneShown(pane_id)) return false;
+        pane.resize_stale = false;
         pane.stale = true;
         return true;
     }
@@ -2460,6 +2536,7 @@ pub const Viewer = struct {
                     owner.mutex.lockUncancelable(owner.terminal.io());
                     defer owner.mutex.unlock(owner.terminal.io());
                     try owner.terminal.resize(self.alloc, .{ .cols = cols, .rows = rows, .cell_size_px = keptCellSize(&owner.terminal) });
+                    pane.resize_stale = !pane.stale or pane.resize_stale;
                     pane.stale = true;
                     try actions.append(arena_alloc, .{
                         .pane_changed = pane.changeLocked(after.pane_id),
@@ -2645,11 +2722,13 @@ pub const Viewer = struct {
             .too_large => |dropped| switch (command) {
                 .pane_history => |capture| {
                     if (self.panes.get(capture.id)) |pane| {
+                        if (capture.refill) pane.history_refill_pending = false;
                         const rows = @min(
                             capture.line_limit orelse pane.history_size,
                             pane.history_size,
                         );
                         pane.history_line_limit = rows / 2;
+                        pane.resize_stale = false;
                         pane.stale = true;
 
                         var arena = self.action_arena.promote(self.alloc);
@@ -2672,6 +2751,7 @@ pub const Viewer = struct {
                     );
                     if (self.panes.get(capture.id)) |pane| {
                         pane.plain_screens = true;
+                        pane.resize_stale = false;
                         pane.stale = true;
                     }
                     return null;
@@ -2721,7 +2801,12 @@ pub const Viewer = struct {
                 content,
             ),
 
-            .pane_history => |capture| try self.receivedPaneHistory(capture.id, content),
+            .pane_history => |capture| if (capture.refill) {
+                if (try self.receivedHistoryRefill(capture.id, content)) {
+                    try actions.append(arena_alloc, .{ .pane_changed = self.panes.get(capture.id).?.change(capture.id) });
+                }
+                try self.recaptureStaleShownPanes();
+            } else try self.receivedPaneHistory(capture.id, content),
 
             .pane_saved_visible => |capture| try self.receivedPaneSavedVisible(capture.id, content),
 
@@ -2844,6 +2929,14 @@ pub const Viewer = struct {
         // until authoritative topology removes it. Channel supplies a
         // completion for every skipped member, so FIFO correlation remains
         // intact without emitting a false pane-changed completion.
+        switch (command) {
+            // The pane keeps its own history.
+            .pane_history => |capture| if (capture.refill) {
+                if (self.panes.get(capture.id)) |pane| pane.history_refill_pending = false;
+                return null;
+            },
+            else => {},
+        }
         if (refresh_pane_id != null) return null;
 
         // tmux ran a capture whose reply was too large, so its pane exists
@@ -3212,6 +3305,28 @@ pub const Viewer = struct {
         pane.stream = Pane.terminalStream(t);
     }
 
+    /// Clear a screen-first recapture's screens: the alternate screen whole,
+    /// the normal screen's rows but not its history. The normal screen's
+    /// rows are cleared directly: an erase of the display could push them
+    /// into the history it keeps.
+    fn clearScreensKeepingHistory(pane: *Pane, t: *Terminal) void {
+        const active_key = t.screens.active_key;
+        if (t.screens.get(.alternate)) |alternate| {
+            t.screens.switchTo(.alternate);
+            t.eraseDisplay(.scroll_complete, false);
+            alternate.eraseHistory(null);
+            alternate.clearSelection();
+        }
+        if (t.screens.get(.primary)) |primary| {
+            t.screens.switchTo(.primary);
+            primary.clearRows(.{ .active = .{} }, null, false);
+            primary.clearSelection();
+        }
+        t.screens.switchTo(active_key);
+        pane.stream.deinit();
+        pane.stream = Pane.terminalStream(t);
+    }
+
     /// Apply a pane's tmux state to its locked terminal.
     fn hydratePaneState(
         self: *Viewer,
@@ -3231,7 +3346,12 @@ pub const Viewer = struct {
         pane.layout_cols = cols;
         pane.layout_rows = rows;
 
-        if (pane.phase == .refreshing) {
+        if (pane.phase == .refreshing and pane.recapture_screen_first) {
+            // Sized first, so its own history reflows as tmux's did, then
+            // only the screens are cleared for tmux's.
+            try t.resize(self.alloc, .{ .cols = cols, .rows = rows, .cell_size_px = keptCellSize(t) });
+            clearScreensKeepingHistory(pane, t);
+        } else if (pane.phase == .refreshing) {
             clearForRecapture(pane, t);
             try t.resize(self.alloc, .{ .cols = cols, .rows = rows, .cell_size_px = keptCellSize(t) });
         } else if (t.cols != cols or t.rows != rows) {
@@ -3461,6 +3581,164 @@ pub const Viewer = struct {
         try hydratePaneHistory(pane, &terminal_owner.terminal, content);
     }
 
+    /// Queue the capture of tmux's history alone, without a pause, that
+    /// follows a screen-first recapture.
+    fn queueHistoryRefill(self: *Viewer, pane_id: usize, pane: *Pane) Allocator.Error!void {
+        const line_limit = pane.history_line_limit orelse self.options.history_line_limit;
+        if (line_limit != null and line_limit.? == 0) return;
+        try self.command_queue.ensureUnusedCapacity(self.alloc, 1);
+        self.command_queue.appendAssumeCapacity(.{
+            .command = .{ .pane_history = .{ .id = pane_id, .line_limit = line_limit, .refill = true } },
+            .group_end = true,
+            .refresh_pane_id = pane_id,
+        });
+        pane.history_refill_pending = true;
+    }
+
+    /// tmux's history after a screen-first recapture. True when it replaced
+    /// the pane's own; a pane where it can't be placed exactly goes stale.
+    fn receivedHistoryRefill(self: *Viewer, id: usize, content: []const u8) !bool {
+        const pane = self.panes.get(id) orelse return false;
+        if (!pane.history_refill_pending) return false;
+        pane.history_refill_pending = false;
+        if (pane.phase != .live) return false;
+        const owner = pane.terminal_owner;
+        owner.mutex.lockUncancelable(owner.terminal.io());
+        defer owner.mutex.unlock(owner.terminal.io());
+        const t = &owner.terminal;
+
+        // The program took the alternate screen since; the normal screen's
+        // history waits there untouched.
+        if (t.screens.active_key != .primary) return false;
+        if (try self.refillHistory(pane, t, content)) return true;
+
+        log.info("history refill without one clean overlap; recapturing pane id={}", .{id});
+        pane.resize_stale = false;
+        pane.stale = true;
+        return false;
+    }
+
+    /// Rows the pane's newest history must match in tmux's to place it.
+    const refill_anchor_rows = 16;
+
+    /// Replace the normal screen's history with tmux's `content`, keeping
+    /// the screen. The pane's newest history rows must appear exactly once
+    /// in tmux's: tmux's rows after them are output the pane hasn't had
+    /// yet, which its output brings. False, with the pane untouched, when
+    /// they don't.
+    fn refillHistory(self: *Viewer, pane: *Pane, t: *Terminal, content: []const u8) !bool {
+        const screen = t.screens.active;
+        const own_rows = historyRowCount(screen);
+        const k = @min(refill_anchor_rows, own_rows);
+        if (k == 0) return false;
+        const anchor = try historyRows(self.alloc, screen, own_rows - k);
+        defer freeRows(self.alloc, anchor);
+        for (anchor) |row| {
+            if (row.len > 0) break;
+        } else return false;
+
+        var scratch = try Terminal.init(t.io(), self.alloc, .{
+            .cols = t.cols,
+            .rows = t.rows,
+            .max_scrollback_bytes = null,
+        });
+        defer scratch.deinit(self.alloc);
+        try hydratePaneHistory(pane, &scratch, content);
+        const tmux = try historyRows(self.alloc, scratch.screens.active, 0);
+        defer freeRows(self.alloc, tmux);
+
+        // tmux prints one line per row at the pane's width; any other count
+        // means its rows can't be cut from the reply.
+        const lines = if (content.len == 0) 0 else std.mem.count(u8, content, "\n") + 1;
+        if (lines != tmux.len) return false;
+
+        var end: ?usize = null;
+        var i: usize = 0;
+        while (i + k <= tmux.len) : (i += 1) {
+            for (anchor, tmux[i .. i + k]) |a, b| {
+                if (!std.mem.eql(u8, a, b)) break;
+            } else {
+                if (end != null) return false;
+                end = i + k;
+            }
+        }
+        const kept_rows = end orelse return false;
+        var cut: usize = content.len;
+        if (kept_rows < lines) {
+            var newlines: usize = 0;
+            for (content, 0..) |c, at| if (c == '\n') {
+                newlines += 1;
+                if (newlines == kept_rows) {
+                    cut = at;
+                    break;
+                }
+            };
+        }
+
+        // The screen as drawn, to write back under the new history.
+        var drawn: std.Io.Writer.Allocating = .init(self.alloc);
+        defer drawn.deinit();
+        {
+            var screen_formatter: formatter.ScreenFormatter = .init(screen, .{
+                .emit = .vt,
+                .unwrap = false,
+                .trim = false,
+            });
+            screen_formatter.content = .{ .selection = Selection.init(
+                screen.pages.getTopLeft(.active),
+                screen.pages.getBottomRight(.active).?,
+                false,
+            ) };
+            try screen_formatter.format(&drawn.writer);
+        }
+        var drawn_bytes = drawn.written();
+        while (std.mem.endsWith(u8, drawn_bytes, "\r\n")) drawn_bytes = drawn_bytes[0 .. drawn_bytes.len - 2];
+
+        const cursor = screen.cursor;
+        screen.eraseHistory(null);
+        screen.clearRows(.{ .active = .{} }, null, false);
+        if (cut > 0) try hydratePaneHistory(pane, t, content[0..cut]);
+        try hydrateScreen(t, .primary, drawn_bytes);
+        Pane.restoreCursor(t.screens.active, .{
+            .x = cursor.x,
+            .y = cursor.y,
+            .pending_wrap = cursor.pending_wrap,
+        });
+        t.screens.active.clearSelection();
+        pane.region_rows_baseline = t.region_rows_scrolled_out;
+        // Kitty pictures placed in the rows rewritten are gone; their
+        // placeholder cells point at the kept uploads again.
+        pane.replayKittyLocked();
+        return true;
+    }
+
+    /// The screen's history rows from row `first` as plain text, trailing
+    /// blanks trimmed.
+    fn historyRows(alloc: Allocator, screen: *const Screen, first: usize) ![][]u8 {
+        var rows: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (rows.items) |row| alloc.free(row);
+            rows.deinit(alloc);
+        }
+        if (first >= historyRowCount(screen)) return rows.toOwnedSlice(alloc);
+        var it = screen.pages.rowIterator(.right_down, .{ .history = .{
+            .y = std.math.cast(size.CellCountInt, first) orelse return error.InvalidPaneGeometry,
+        } }, null);
+        while (it.next()) |pin| {
+            var text: std.Io.Writer.Allocating = .init(alloc);
+            defer text.deinit();
+            try screen.dumpString(&text.writer, .{ .tl = pin, .br = pin, .unwrap = false });
+            const trimmed = std.mem.trimEnd(u8, text.written(), " \n");
+            try rows.append(alloc, try alloc.dupe(u8, trimmed));
+        }
+        return rows.toOwnedSlice(alloc);
+    }
+
+    fn freeRows(alloc: Allocator, rows: [][]u8) void {
+        for (rows) |row| alloc.free(row);
+        alloc.free(rows);
+    }
+
     fn hydratePaneHistory(pane: *const Pane, t: *Terminal, content: []const u8) !void {
         if (!pane.has_history) return;
         const replay_state = try SnapshotReplayState.begin(t, .primary);
@@ -3655,7 +3933,17 @@ pub const Viewer = struct {
             (pane.primary_stale or pane.saved_primary_rows != t.rows);
         const left_alternate = snapshot_alternate and t.screens.active_key == .primary;
         pane.primary_stale = primary_stale and !left_alternate;
-        if (primary_stale and left_alternate) pane.stale = true;
+        if (primary_stale and left_alternate) {
+            pane.resize_stale = false;
+            pane.stale = true;
+        }
+
+        // The screens are tmux's; its history follows without holding the
+        // pane, unless the pane is to be recaptured anyway.
+        if (pane.recapture_screen_first) {
+            pane.recapture_screen_first = false;
+            if (!pane.stale and t.screens.active_key == .primary) try self.queueHistoryRefill(id, pane);
+        }
         return true;
     }
 
@@ -3736,6 +4024,7 @@ pub const Viewer = struct {
                     owner.terminal.screens.active_key == .primary;
                 if (left_alternate) {
                     pane.primary_stale = false;
+                    pane.resize_stale = false;
                     pane.stale = true;
                 }
                 break :live .{
@@ -3862,7 +4151,10 @@ pub const Viewer = struct {
         var len: usize = 0;
         const history_line_limit = pane.history_line_limit orelse
             self.options.history_line_limit;
-        if (history_line_limit == null or history_line_limit.? > 0) {
+        // A screen-first recapture keeps the pane's history; tmux's follows.
+        if (!pane.recapture_screen_first and
+            (history_line_limit == null or history_line_limit.? > 0))
+        {
             storage[len] = .{ .pane_history = .{
                 .id = pane_id,
                 .line_limit = history_line_limit,
@@ -4170,6 +4462,10 @@ const Command = union(enum) {
     const CaptureHistory = struct {
         id: usize,
         line_limit: ?usize,
+
+        /// tmux's history alone, without a pause, after a screen-first
+        /// recapture: it replaces the live pane's history, not a snapshot's.
+        refill: bool = false,
     };
 
     const CaptureScreen = struct {
@@ -7701,6 +7997,181 @@ test "paused recapture replays output that postdates the snapshot" {
     const contents = try pane.terminal_owner.terminal.plainString(testing.allocator);
     defer testing.allocator.free(contents);
     try testing.expectEqualStrings("SNAPLATE", contents);
+}
+
+/// A screen-first recapture of pane 1 (20x5, history m1 to m12 under a-e)
+/// through its first stage: tmux paused it, sent its screens S0 to S4 with
+/// the cursor after S4, and the pane is live again with its own history.
+/// Returns the history-only capture queued after it, still unanswered.
+fn testScreenFirstStage(viewer: *Viewer) !*Viewer.Pane {
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    var printed: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer printed.deinit();
+    for (1..13) |i| try printed.writer.print("m{d}\r\n", .{i});
+    try printed.writer.writeAll("a\r\nb\r\nc\r\nd\r\ne");
+    const pane = try testResizePane(viewer, 1, 5, printed.written());
+
+    const AcceptPause = struct {
+        pub fn submitPaneRefresh(_: @This(), members: []const []const u8) !void {
+            try testing.expectEqual(1, members.len);
+            try testing.expectEqualStrings("refresh-client -A '%1:pause'", members[0]);
+        }
+    };
+    try viewer.refreshPaneWith(1, .{ .screen_first = true }, AcceptPause{});
+    const paused = testComplete(viewer, "");
+    const group = testCommandWith(paused, "refresh-client -A '%1:continue'").?;
+    // State, both screens, pending and continue: no history capture.
+    try testing.expectEqual(5, group.members.len);
+    for (group.members) |member| try testing.expect(std.mem.indexOf(u8, member, " -S ") == null);
+
+    _ = testComplete(viewer, "%1;20;5;2;4;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;14;0;4;;zsh;/tmp");
+    _ = testComplete(viewer, "");
+    _ = testComplete(viewer, "S0\nS1\nS2\nS3\nS4");
+    const pending = testComplete(viewer, "");
+    try testing.expect(testHasPaneChange(pending, 1));
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    // The refill: tmux's history only, without a pause.
+    try testing.expect(testRefillMember(pending) != null);
+    _ = testComplete(viewer, "");
+    return pane;
+}
+
+fn testRefillMember(actions: []const Viewer.Action) ?[]const u8 {
+    for (actions) |action| switch (action) {
+        .command => |group| for (group.members) |m| {
+            if (std.mem.startsWith(u8, m, "capture-pane ") and
+                std.mem.indexOf(u8, m, " -S ") != null and
+                std.mem.indexOf(u8, m, " -E -1 ") != null) return m;
+        },
+        else => {},
+    };
+    return null;
+}
+
+fn testExpectRows(screen: *Screen, tag: enum { history, active }, expected: []const u8) !void {
+    const got = try screen.dumpStringAlloc(testing.allocator, switch (tag) {
+        .history => .{ .history = .{} },
+        .active => .{ .active = .{} },
+    });
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(expected, got);
+}
+
+const test_mirror_history = "m1\nm2\nm3\nm4\nm5\nm6\nm7\nm8\nm9\nm10\nm11\nm12";
+
+test "a screen-first recapture keeps the pane's history and replaces its screen" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testScreenFirstStage(&viewer);
+    const screen = pane.terminal_owner.terminal.screens.active;
+    try testExpectRows(screen, .history, test_mirror_history);
+    try testExpectRows(screen, .active, "S0\nS1\nS2\nS3\nS4");
+    try testing.expect(pane.history_refill_pending);
+}
+
+test "a pane resized by a layout change is recaptured screen first, one fallen behind in full" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    try viewer.windows.append(testing.allocator, try testZoomedWindow(
+        0,
+        test_split_layouts[0],
+        test_zoomed_layouts[0],
+        true,
+    ));
+    const resized = try testLivePane(&viewer, 0, 50, 41, testRows(0, 49, "\r\n"));
+    // tmux's layout gives it 44 rows: the mirror follows and goes stale.
+    resized.layout_rows = 44;
+    try viewer.reconcileGeometry();
+    try testing.expect(resized.stale and resized.resize_stale);
+    try viewer.recaptureStaleShownPanes();
+    try testing.expect(resized.recapture_screen_first);
+
+    var other = try Viewer.init(testing.io, testing.allocator, .{});
+    defer other.deinit();
+    other.state = .command_queue;
+    other.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    try other.windows.append(testing.allocator, try testZoomedWindow(
+        0,
+        test_split_layouts[0],
+        test_zoomed_layouts[0],
+        true,
+    ));
+    const behind = try testLivePane(&other, 0, 50, 41, testRows(0, 49, "\r\n"));
+    behind.layout_rows = 44;
+    try other.reconcileGeometry();
+    // A dropped output line besides: the history can't be trusted.
+    try testing.expect(other.fellBehind(0));
+    try testing.expect(!behind.resize_stale);
+    try other.recaptureStaleShownPanes();
+    try testing.expect(!behind.recapture_screen_first);
+}
+
+test "a history refill with a clean overlap takes tmux's history and leaves the screen" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testScreenFirstStage(&viewer);
+    const t = &pane.terminal_owner.terminal;
+    const cursor = t.screens.active.cursor;
+
+    // tmux kept two rows the mirror never had.
+    const refilled = testComplete(&viewer, "x1\nx2\n" ++ test_mirror_history);
+    try testing.expect(testHasPaneChange(refilled, 1));
+    try testing.expect(!pane.stale);
+    try testing.expect(!pane.history_refill_pending);
+    try testExpectRows(t.screens.active, .history, "x1\nx2\n" ++ test_mirror_history);
+    try testExpectRows(t.screens.active, .active, "S0\nS1\nS2\nS3\nS4");
+    try testing.expectEqual(cursor.x, t.screens.active.cursor.x);
+    try testing.expectEqual(cursor.y, t.screens.active.cursor.y);
+}
+
+test "a history refill drops tmux's rows the pane's output hasn't brought yet" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testScreenFirstStage(&viewer);
+    const t = &pane.terminal_owner.terminal;
+
+    // Between the stages: two lines push S0 and S1 into the history.
+    testOutput(&viewer, 1, "\r\nT1\r\nT2");
+    // tmux captured after a third line the client hasn't had yet.
+    _ = testComplete(&viewer, "x1\nx2\n" ++ test_mirror_history ++ "\nS0\nS1\nS2");
+    try testing.expect(!pane.stale);
+    try testExpectRows(t.screens.active, .history, "x1\nx2\n" ++ test_mirror_history ++ "\nS0\nS1");
+    testOutput(&viewer, 1, "\r\nT3");
+    try testExpectRows(t.screens.active, .history, "x1\nx2\n" ++ test_mirror_history ++ "\nS0\nS1\nS2");
+    try testExpectRows(t.screens.active, .active, "S3\nS4\nT1\nT2\nT3");
+}
+
+test "a history refill without one clean overlap marks the pane stale and keeps its history" {
+    for ([_][]const u8{
+        // The pane's newest rows aren't in tmux's history.
+        "q1\nq2\nq3",
+        // They're there twice: which seam is right can't be told.
+        test_mirror_history ++ "\n" ++ test_mirror_history,
+    }) |reply| {
+        var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+        defer viewer.deinit();
+        const pane = try testScreenFirstStage(&viewer);
+        _ = testComplete(&viewer, reply);
+        try testing.expect(pane.stale);
+        try testing.expect(!pane.resize_stale);
+        try testExpectRows(pane.terminal_owner.terminal.screens.active, .history, test_mirror_history);
+    }
+}
+
+test "a history refill is skipped while the pane is on the alternate screen" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testScreenFirstStage(&viewer);
+    const t = &pane.terminal_owner.terminal;
+    testOutput(&viewer, 1, "\x1b[?1049h");
+    try testing.expectEqual(ScreenSet.Key.alternate, t.screens.active_key);
+    _ = testComplete(&viewer, "x1\nx2\n" ++ test_mirror_history);
+    try testing.expect(!pane.stale);
+    try testing.expectEqual(ScreenSet.Key.alternate, t.screens.active_key);
+    try testExpectRows(t.screens.get(.primary).?, .history, test_mirror_history);
 }
 
 test "a recapture whose pane state never came replaces the old history rather than adding to it" {
