@@ -2315,10 +2315,12 @@ pub const Viewer = struct {
         return false;
     }
 
-    /// Whether the pane is in the session's current window.
+    /// Whether the pane is on screen: in the session's current window and,
+    /// when that window is zoomed, its zoomed pane. A hidden pane goes stale
+    /// and is recaptured when it's shown, not with the one shown now.
     fn paneShown(self: *const Viewer, pane_id: usize) bool {
         for (self.windows.items) |window| {
-            if (window.is_active) return layoutContains(window.layout, pane_id);
+            if (window.is_active) return layoutContains(window.visible_layout, pane_id);
         }
         return false;
     }
@@ -6396,12 +6398,12 @@ test "zoomed geometry follows visible layout" {
     } } });
 
     // Zoom moved to pane 1 without a client resize from this Viewer, so both
-    // shown panes take the new geometry and are recaptured. tmux 3.1 can't
-    // pause a pane, so each recapture is the snapshot group itself.
-    try testing.expectEqual(3, actions.len);
+    // panes take the new geometry and go stale; only pane 1, now shown, is
+    // recaptured. tmux 3.1 can't pause a pane, so the recapture is the
+    // snapshot group itself. Hidden pane 0 waits until it's shown.
+    try testing.expectEqual(2, actions.len);
     try testing.expect(actions[0] == .windows);
     try testing.expect(actions[1] == .command);
-    try testing.expect(actions[2] == .command);
     try testing.expect(viewer.windows.items[0].is_zoomed);
     try testing.expectEqual(1, viewer.windows.items[0].active_pane_id);
     try testing.expectEqual(83, viewer.windows.items[0].width);
@@ -6414,7 +6416,8 @@ test "zoomed geometry follows visible layout" {
     try testing.expectEqual(pane_1, viewer.panes.get(1).?);
     try testing.expectEqual(terminal_0, &viewer.panes.get(0).?.terminal_owner.terminal);
     try testing.expectEqual(terminal_1, &viewer.panes.get(1).?.terminal_owner.terminal);
-    try testing.expectEqual(Viewer.Pane.Phase.refreshing, pane_0.phase);
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane_0.phase);
+    try testing.expect(pane_0.stale);
     try testing.expectEqual(Viewer.Pane.Phase.refreshing, pane_1.phase);
 
     const successor_actions = viewer.next(.{ .tmux = .{ .layout_change = .{
@@ -8440,6 +8443,36 @@ fn expectShownKeyboard(pane: *Viewer.Pane) !void {
     try testing.expect(!pane.stale);
     try expectScreen(pane, testRows(0, 24, "\n") ++ "R25", testRows(26, 49, "\n") ++ "$");
     try testing.expect(resize.cursorMatches(&pane.terminal_owner.terminal, 1, 24));
+}
+
+test "a zoomed window recaptures only its shown pane and leaves the hidden one stale until it shows" {
+    // A switch between zoomed panes resizes both, and both go stale. Only
+    // the shown one is recaptured; the hidden one is when it's shown again.
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    try viewer.windows.append(testing.allocator, try testZoomedWindow(
+        0,
+        test_split_layouts[0],
+        test_zoomed_layouts[0],
+        true,
+    ));
+    const shown = try testLivePane(&viewer, 0, 50, 41, "");
+    const hidden = try testLivePane(&viewer, 1, 24, 41, "");
+    shown.stale = true;
+    hidden.stale = true;
+
+    try viewer.recaptureStaleShownPanes();
+
+    var recaptured = [_]bool{ false, false };
+    var it = viewer.command_queue.iterator(.forward);
+    while (it.next()) |queued| {
+        if (queued.refresh_pane_id) |id| recaptured[id] = true;
+    }
+    try testing.expect(recaptured[0]);
+    try testing.expect(!recaptured[1]);
+    try testing.expect(hidden.stale);
+    try testing.expect(!viewer.staleIfShownLive(1));
 }
 
 test "a client resize captures only the current window's zoomed pane and leaves hidden ones to a recapture" {
