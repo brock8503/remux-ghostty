@@ -3795,6 +3795,17 @@ pub fn eraseDisplay(
 
             // Unsets pending wrap state. Should be done by eraseLine.
             assert(!self.screens.active.cursor.pending_wrap);
+
+            if (comptime build_options.kitty_graphics) {
+                // Pictures in the erased cells go with their text.
+                self.screens.active.kitty_images.clearBelow(
+                    self.io(),
+                    self.screens.active.alloc,
+                    self,
+                    self.screens.active.cursor.x,
+                    self.screens.active.cursor.y,
+                );
+            }
         },
 
         .above => {

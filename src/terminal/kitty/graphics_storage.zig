@@ -1190,6 +1190,43 @@ pub const ImageStorage = struct {
             self.images.count() != images_before) self.markMutated(io);
     }
 
+    /// Delete placements in the cells ED0 erases: the cursor's row from
+    /// `x` right, and every row below it. Their pictures go with the text
+    /// erased over them, as a clear made of ESC [ H ESC [ J expects.
+    /// Virtual placements live in the cells' placeholders and go with them.
+    pub fn clearBelow(
+        self: *ImageStorage,
+        io: std.Io,
+        alloc: Allocator,
+        t: *terminal.Terminal,
+        x: size.CellCountInt,
+        y: size.CellCountInt,
+    ) void {
+        const placements_before = self.placements.count();
+        var it = self.placements.iterator();
+        while (it.next()) |entry| {
+            switch (entry.value_ptr.location) {
+                .pin => |pin| if (pin.garbage) continue,
+                .virtual, .relative => continue,
+            }
+            const image = self.imageById(entry.key_ptr.image_id) orelse continue;
+            const rect = entry.value_ptr.rect(image, t) orelse continue;
+            // A bottom edge in history means the picture is wholly above.
+            const bottom = t.screens.active.pages.pointFromPin(
+                .active,
+                rect.bottom_right,
+            ) orelse continue;
+            if (bottom.active.y < y) continue;
+            if (bottom.active.y == y and bottom.active.x < x) continue;
+
+            const image_id = entry.key_ptr.image_id;
+            self.removePlacement(t.screens.active, entry);
+            self.deleteIfUnused(alloc, image_id);
+        }
+        _ = self.removeOrphans(t.screens.active, null);
+        if (self.placements.count() != placements_before) self.markMutated(io);
+    }
+
     /// Delete placements, images.
     pub fn delete(
         self: *ImageStorage,
@@ -3070,6 +3107,54 @@ test "storage: erase display preserves scrollback and reclaims unplaced images" 
     try testing.expect(s.images.contains(1));
     try testing.expect(!s.images.contains(2));
     try testing.expect(!s.images.contains(3));
+}
+
+test "storage: erase below drops placements in the erased cells only" {
+    // `clear` on a terminal whose clear is ESC [ H ESC [ J erases with ED0
+    // from the top left: pictures in the erased cells go with their text.
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var t = try terminal.Terminal.init(io, alloc, .{ .rows = 4, .cols = 4 });
+    defer t.deinit(alloc);
+    t.width_px = 4;
+    t.height_px = 4;
+
+    const s = &t.screens.active.kitty_images;
+    // 1 above the cursor's row, 2 below it, 3 left of the cursor on its
+    // row, 4 at and right of the cursor.
+    const spots = [_]point.Coordinate{
+        .{ .x = 0, .y = 0 },
+        .{ .x = 0, .y = 2 },
+        .{ .x = 0, .y = 1 },
+        .{ .x = 2, .y = 1 },
+    };
+    for (spots, 1..) |spot, id| {
+        try s.addImage(io, alloc, t.screens.active, .{ .id = @intCast(id), .width = 1, .height = 1 });
+        try s.addPlacement(io, alloc, t.screens.active, @intCast(id), 1, .{
+            .location = .{ .pin = try trackPin(&t, spot) },
+        });
+    }
+
+    t.setCursorPos(2, 3);
+    t.eraseDisplay(.below, false);
+
+    const key = struct {
+        fn of(id: u32) ImageStorage.PlacementKey {
+            return .{ .image_id = id, .placement_id = .{ .tag = .external, .id = 1 } };
+        }
+    }.of;
+    try testing.expect(s.placements.contains(key(1)));
+    try testing.expect(!s.placements.contains(key(2)));
+    try testing.expect(s.placements.contains(key(3)));
+    try testing.expect(!s.placements.contains(key(4)));
+    try testing.expect(!s.images.contains(2));
+    try testing.expect(!s.images.contains(4));
+
+    // From the top left, as `clear` sends it, ED0 erases every picture.
+    t.setCursorPos(1, 1);
+    t.eraseDisplay(.below, false);
+    try testing.expectEqual(@as(usize, 0), s.placements.count());
 }
 
 test "storage: cell offsets stay within explicit destination rectangle" {
