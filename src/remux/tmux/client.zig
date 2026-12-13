@@ -265,6 +265,17 @@ pub const ControlClient = struct {
         self: *ControlClient,
         pane_id: usize,
     ) Error!void {
+        return self.refreshPaneWith(pane_id, .{});
+    }
+
+    /// `refreshPane`, with the viewer's options: `screen_first` takes the
+    /// pane's screens first and its history after, without holding the pane,
+    /// when its own history still holds (a pane a switch resized).
+    pub fn refreshPaneWith(
+        self: *ControlClient,
+        pane_id: usize,
+        opts: Viewer.RefreshOptions,
+    ) Error!void {
         try self.validateCommandAdmission();
 
         const Submitter = struct {
@@ -281,7 +292,7 @@ pub const ControlClient = struct {
                 );
             }
         };
-        try self.viewer.refreshPane(pane_id, Submitter{
+        try self.viewer.refreshPaneWith(pane_id, opts, Submitter{
             .channel = &self.channel,
         });
     }

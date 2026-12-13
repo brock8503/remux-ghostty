@@ -1793,6 +1793,16 @@ GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_refresh_pane(
     ghostty_tmux_client_t,
     uint64_t);
 
+// As ghostty_tmux_client_refresh_pane, for a pane whose own history still
+// holds, as one a pane switch resized: its screens are taken first and its
+// PANE_CHANGED comes after one round trip; tmux's history follows without
+// holding the pane, and replaces the pane's only where it joins cleanly (else
+// the pane is recaptured in full). A pane it can't do that for (alternate
+// screen, no history, a stale primary) gets the full refresh. Same results.
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_refresh_pane_screen_first(
+    ghostty_tmux_client_t,
+    uint64_t);
+
 // Resizes the control client with refresh-client -C, bracketed by pane samples
 // in one command line. When the reply arrives each pane's terminal repeats
 // tmux's resize with tmux's own row rules, and a pane it can't follow exactly

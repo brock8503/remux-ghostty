@@ -525,6 +525,17 @@ export fn ghostty_tmux_client_refresh_pane(
     return .ok;
 }
 
+export fn ghostty_tmux_client_refresh_pane_screen_first(
+    client: ?*Client,
+    pane_id: u64,
+) Result {
+    const value = client orelse return .invalid_input;
+    const id = std.math.cast(usize, pane_id) orelse return .invalid_input;
+    value.control.refreshPaneWith(id, .{ .screen_first = true }) catch |err|
+        return mapClientError(err);
+    return .ok;
+}
+
 export fn ghostty_tmux_client_set_client_size(
     client: ?*Client,
     columns: u16,
@@ -1537,6 +1548,45 @@ test "tmux C client pane refresh boundary" {
         ControlClient.PanePhase.live,
         client.control.panePhase(0).?,
     );
+}
+
+test "tmux C client screen-first pane refresh boundary" {
+    const testing = std.testing;
+    var context: TestContext = .{};
+    var client = try Client.init(testing.allocator, testConfig(&context));
+    defer client.deinit();
+    context.client = &client;
+
+    try testing.expectEqual(
+        Result.invalid_input,
+        ghostty_tmux_client_refresh_pane_screen_first(null, 0),
+    );
+    try testing.expectEqual(
+        Result.not_ready,
+        ghostty_tmux_client_refresh_pane_screen_first(&client, 0),
+    );
+    try openPaneTestClient(&client);
+    try testing.expectEqual(
+        Result.pane_unknown,
+        ghostty_tmux_client_refresh_pane_screen_first(&client, 99),
+    );
+    try testing.expectEqual(
+        Result.ok,
+        ghostty_tmux_client_refresh_pane_screen_first(&client, 0),
+    );
+    try testing.expectEqual(
+        Result.not_ready,
+        ghostty_tmux_client_refresh_pane_screen_first(&client, 0),
+    );
+
+    // The pane has no history of its own to keep, so it's refreshed in full.
+    var outbound: Bytes = undefined;
+    try testing.expectEqual(
+        Result.ok,
+        ghostty_tmux_client_outbound(&client, &outbound),
+    );
+    const bytes = try outbound.slice();
+    try testing.expect(std.mem.indexOf(u8, bytes, " ; capture-pane -p -e -N -q -S -") != null);
 }
 
 test "tmux C client window pane metadata refresh boundary" {
