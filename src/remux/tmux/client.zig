@@ -1109,7 +1109,7 @@ test "control client owns and replaces session name" {
 test "control client hydrates as one group and keeps later command independent" {
     const testing = std.testing;
 
-    var client = try ControlClient.init(testing.io, testing.allocator, .{});
+    var client = try ControlClient.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
     defer client.deinit();
     var actions: TestActions = .{};
     defer actions.deinit();
@@ -1172,7 +1172,7 @@ test "control client window close lists windows and unlinked close writes nothin
 test "control client hydration error skips only its group" {
     const testing = std.testing;
 
-    var client = try ControlClient.init(testing.io, testing.allocator, .{});
+    var client = try ControlClient.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
     defer client.deinit();
     var actions: TestActions = .{};
     defer actions.deinit();
@@ -1258,7 +1258,7 @@ fn feedTraceRecapture(client: *ControlClient, actions: *TestActions, first: usiz
 test "control client survives a pane that closes before its hydration runs" {
     const testing = std.testing;
 
-    var client = try ControlClient.init(testing.io, testing.allocator, .{});
+    var client = try ControlClient.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
     defer client.deinit();
     var actions: TestActions = .{};
     defer actions.deinit();
@@ -1299,7 +1299,7 @@ test "control client survives a pane that closes before its hydration runs" {
 test "control client hydrates again a pane tmux still lists after refusing its group" {
     const testing = std.testing;
 
-    var client = try ControlClient.init(testing.io, testing.allocator, .{});
+    var client = try ControlClient.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
     defer client.deinit();
     var actions: TestActions = .{};
     defer actions.deinit();
@@ -1347,7 +1347,7 @@ test "control client hydrates again a pane tmux still lists after refusing its g
 test "control client ends when tmux keeps listing a pane it refuses" {
     const testing = std.testing;
 
-    var client = try ControlClient.init(testing.io, testing.allocator, .{});
+    var client = try ControlClient.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
     defer client.deinit();
     var actions: TestActions = .{};
     defer actions.deinit();
@@ -1390,7 +1390,7 @@ test "control client ends when tmux keeps listing a pane it refuses" {
 test "control client hydrates a pane tmux only skipped after other panes closed twice" {
     const testing = std.testing;
 
-    var client = try ControlClient.init(testing.io, testing.allocator, .{});
+    var client = try ControlClient.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
     defer client.deinit();
     var actions: TestActions = .{};
     defer actions.deinit();
@@ -1643,7 +1643,7 @@ test "control client reports unsupported tmux version detail" {
 test "control client exposes pane phase and retained terminal lifetime" {
     const testing = std.testing;
 
-    var client = try ControlClient.init(testing.io, testing.allocator, .{});
+    var client = try ControlClient.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
     var client_live = true;
     defer if (client_live) client.deinit();
     var actions: TestActions = .{};
@@ -1952,9 +1952,7 @@ fn openTraceStartupTestClient(
 test "control client recaptures fewer history rows after their reply is too large" {
     const testing = std.testing;
 
-    var client = try ControlClient.init(testing.io, testing.allocator, .{
-        .history_line_limit = 2_000,
-    });
+    var client = try ControlClient.init(testing.io, testing.allocator, .{ .history_line_limit = 2_000, .pause_before_hydration = false });
     defer client.deinit();
     var actions: TestActions = .{};
     defer actions.deinit();
@@ -2045,9 +2043,7 @@ test "control client recaptures fewer history rows after their reply is too larg
 test "control client recaptures plain screens after their styled reply is too large" {
     const testing = std.testing;
 
-    var client = try ControlClient.init(testing.io, testing.allocator, .{
-        .history_line_limit = 0,
-    });
+    var client = try ControlClient.init(testing.io, testing.allocator, .{ .history_line_limit = 0, .pause_before_hydration = false });
     defer client.deinit();
     var actions: TestActions = .{};
     defer actions.deinit();
@@ -2126,9 +2122,7 @@ test "control client recaptures plain screens after their styled reply is too la
 test "control client reads past the rest of a pending escape sequence too large to keep" {
     const testing = std.testing;
 
-    var client = try ControlClient.init(testing.io, testing.allocator, .{
-        .history_line_limit = 0,
-    });
+    var client = try ControlClient.init(testing.io, testing.allocator, .{ .history_line_limit = 0, .pause_before_hydration = false });
     defer client.deinit();
     var actions: TestActions = .{};
     defer actions.deinit();
@@ -2243,6 +2237,7 @@ fn expectDroppedPendingRestSkipped(
 test "control client skips the rest of a dropped pending CSI" {
     var client = try ControlClient.init(std.testing.io, std.testing.allocator, .{
         .history_line_limit = 0,
+        .pause_before_hydration = false,
     });
     defer client.deinit();
     var actions: TestActions = .{};
@@ -2257,6 +2252,7 @@ test "control client skips the rest of a dropped pending CSI" {
 test "control client skips the rest of a dropped pending OSC that would set a color" {
     var client = try ControlClient.init(std.testing.io, std.testing.allocator, .{
         .history_line_limit = 0,
+        .pause_before_hydration = false,
     });
     defer client.deinit();
     var actions: TestActions = .{};
@@ -2274,6 +2270,7 @@ test "control client skips the rest of a dropped pending OSC that would set a co
 test "control client skips the rest of a dropped pending OSC that would set a title" {
     var client = try ControlClient.init(std.testing.io, std.testing.allocator, .{
         .history_line_limit = 0,
+        .pause_before_hydration = false,
     });
     defer client.deinit();
     var actions: TestActions = .{};
@@ -2290,6 +2287,7 @@ test "control client skips the rest of a dropped pending OSC that would set a ti
 test "control client skips the rest of a dropped pending DCS through its ST" {
     var client = try ControlClient.init(std.testing.io, std.testing.allocator, .{
         .history_line_limit = 0,
+        .pause_before_hydration = false,
     });
     defer client.deinit();
     var actions: TestActions = .{};
@@ -2309,6 +2307,7 @@ test "control client skips the rest of a dropped pending DCS through its ST" {
 test "control client skips the rest of a dropped pending APC that would draw an image" {
     var client = try ControlClient.init(std.testing.io, std.testing.allocator, .{
         .history_line_limit = 0,
+        .pause_before_hydration = false,
     });
     defer client.deinit();
     var actions: TestActions = .{};
@@ -2326,6 +2325,7 @@ test "control client skips the rest of a dropped pending APC that would draw an 
 test "control client skips the rest of a dropped pending screen title through ESC" {
     var client = try ControlClient.init(std.testing.io, std.testing.allocator, .{
         .history_line_limit = 0,
+        .pause_before_hydration = false,
     });
     defer client.deinit();
     var actions: TestActions = .{};

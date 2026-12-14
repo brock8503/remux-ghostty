@@ -410,6 +410,12 @@ pub const Viewer = struct {
         /// Initial control-client grid reported before the first topology
         /// query. Null leaves sizing to tmux.
         initial_client_size: ?ClientSize = null,
+
+        /// tmux 3.2 or later: pause each new pane before its first
+        /// hydration's captures and continue it after them (see
+        /// `queueHydrationGroup`). Off only for tests that script tmux's
+        /// replies to the unpaused hydration.
+        pause_before_hydration: bool = true,
     };
 
     pub const ExitReason = union(enum) {
@@ -699,6 +705,15 @@ pub const Viewer = struct {
         /// tmux refused or skipped one of this pane's first-hydration
         /// captures, and the pane waits for tmux to list the session's panes.
         awaiting_recheck: bool = false,
+
+        /// tmux 3.2 or later: a first hydration asked tmux to pause this
+        /// pane and waits for the reply. Its captures are sent once every
+        /// pane paused with it has replied.
+        hydration_pausing: bool = false,
+
+        /// tmux paused this pane for its first hydration, which waits for
+        /// the other panes' pauses before its captures are sent.
+        hydration_paused: bool = false,
 
         pub const Phase = enum {
             initial_hydrating,
@@ -1453,7 +1468,14 @@ pub const Viewer = struct {
     /// tmux paused the pane. Nothing it sends for the pane from now on is in
     /// the snapshot, so it's kept and applied after it.
     fn receivedPanePaused(self: *Viewer, pane_id: usize) Allocator.Error!void {
-        const pane = self.panes.get(pane_id) orelse return;
+        const pane = self.panes.get(pane_id) orelse return self.hydratePausedPanes();
+        if (pane.phase == .initial_hydrating and pane.hydration_pausing) {
+            pane.hydration_pausing = false;
+            pane.hydration_paused = true;
+            pane.replay_output = true;
+            pane.replay.clearRetainingCapacity();
+            return self.hydratePausedPanes();
+        }
         if (pane.phase != .refresh_pausing) return;
 
         var storage: [recapture_command_capacity]Command = undefined;
@@ -1724,6 +1746,16 @@ pub const Viewer = struct {
             // tmux dropped the rest of a kitty upload in flight.
             .pause => |id| {
                 const pane = self.panes.get(id) orelse return &.{};
+                // The pause a first hydration asked for: its captures and
+                // replay cover what tmux dropped, and its continue follows
+                // them. tmux sends it after the command's reply. tmux drops
+                // the rest of an upload in flight at this pause too.
+                if (pane.phase == .initial_hydrating and
+                    (pane.hydration_pausing or pane.replay_output))
+                {
+                    pane.kitty.cut(pane.terminal_owner.terminal.gpa());
+                    return &.{};
+                }
                 pane.flow_paused = true;
                 pane.kitty.cut(pane.terminal_owner.terminal.gpa());
                 flow_changed = self.flowControlForUploads() catch return self.defunct();
@@ -4003,7 +4035,13 @@ pub const Viewer = struct {
         const data = control.decodeEscapedOutput(out.data);
         return switch (pane.phase) {
             .initial_hydrating, .refresh_pausing => hydrating: {
-                pane.utf8_carry.update(data);
+                // A paused first hydration keeps what tmux sends after the
+                // pause for after the snapshot, as a paused recapture does.
+                if (pane.phase == .initial_hydrating and pane.replay_output) {
+                    try pane.replay.appendSlice(self.alloc, data);
+                } else {
+                    pane.utf8_carry.update(data);
+                }
                 break :hydrating null;
             },
             .refreshing => refreshing: {
@@ -4174,18 +4212,67 @@ pub const Viewer = struct {
         return storage[0..len];
     }
 
-    /// Queue one command group hydrating `pane_ids`, each held in `panes`:
-    /// the shared pane state, then each pane's captures. Nothing is queued if
-    /// allocation fails.
+    /// Hydrate `pane_ids`, each held in `panes`. On tmux 3.2 or later each
+    /// pane is first paused, in one command group, and its captures follow
+    /// once every pause has replied (`hydratePausedPanes`): tmux 3.8 can
+    /// send a pane's output newer than a capture before the capture's reply
+    /// while a non-control client is attached, and a pane paused before its
+    /// capture sends nothing until it's continued after it. Older tmux gets
+    /// the captures at once. Nothing is queued if allocation fails.
     fn queueHydrationGroup(
         self: *Viewer,
         panes: *const PanesMap,
         pane_ids: []const usize,
     ) Allocator.Error!void {
         if (pane_ids.len == 0) return;
+        if (!self.options.pause_before_hydration or !self.supportsPanePause()) {
+            return self.queueHydrationCaptures(panes, pane_ids, false);
+        }
+        try self.command_queue.ensureUnusedCapacity(self.alloc, pane_ids.len);
+        for (pane_ids, 0..) |pane_id, index| {
+            const pane = panes.get(pane_id).?;
+            pane.hydration_pausing = true;
+            pane.hydration_paused = false;
+            self.command_queue.appendAssumeCapacity(.{
+                .command = .{ .pane_pause = pane_id },
+                .group_end = index + 1 == pane_ids.len,
+            });
+        }
+    }
+
+    /// Once no first hydration waits for a pause reply, sends the captures
+    /// of the panes tmux paused, shown panes first, each continued after
+    /// them in the same group. The continues must stay last: output tmux
+    /// sends after one then comes after the group's replies, when the pane
+    /// is live, or before the pending reply, which replays it.
+    fn hydratePausedPanes(self: *Viewer) Allocator.Error!void {
+        var paused: std.ArrayList(usize) = .empty;
+        defer paused.deinit(self.alloc);
+        for (self.panes.keys(), self.panes.values()) |pane_id, pane| {
+            if (pane.hydration_pausing) return;
+            if (pane.hydration_paused) try paused.append(self.alloc, pane_id);
+        }
+        if (paused.items.len == 0) return;
+        shownPanesFirst(self.windows.items, paused.items);
+        try self.queueHydrationCaptures(&self.panes, paused.items, true);
+        for (paused.items) |pane_id| self.panes.get(pane_id).?.hydration_paused = false;
+    }
+
+    /// Queue one command group hydrating `pane_ids`, each held in `panes`:
+    /// the shared pane state, then each pane's captures, then with
+    /// `continue_panes` each pane's continue. Nothing is queued if
+    /// allocation fails.
+    fn queueHydrationCaptures(
+        self: *Viewer,
+        panes: *const PanesMap,
+        pane_ids: []const usize,
+        continue_panes: bool,
+    ) Allocator.Error!void {
+        if (pane_ids.len == 0) return;
+        const continues: usize = if (continue_panes) pane_ids.len else 0;
         try self.command_queue.ensureUnusedCapacity(
             self.alloc,
-            1 + hydration_command_capacity * pane_ids.len,
+            1 + hydration_command_capacity * pane_ids.len + continues,
         );
         self.command_queue.appendAssumeCapacity(.{
             .command = .pane_state,
@@ -4201,10 +4288,16 @@ pub const Viewer = struct {
             for (hydration, 0..) |command, command_index| {
                 self.command_queue.appendAssumeCapacity(.{
                     .command = command,
-                    .group_end = pane_index + 1 == pane_ids.len and
+                    .group_end = continues == 0 and pane_index + 1 == pane_ids.len and
                         command_index + 1 == hydration.len,
                 });
             }
+        }
+        for (0..continues) |index| {
+            self.command_queue.appendAssumeCapacity(.{
+                .command = .{ .pane_continue = pane_ids[index] },
+                .group_end = index + 1 == continues,
+            });
         }
     }
 
@@ -4213,7 +4306,12 @@ pub const Viewer = struct {
     /// already removed needs nothing; the others wait for tmux to list the
     /// session's panes.
     fn hydrationNotRun(self: *Viewer, pane_id: usize, refused: bool) Allocator.Error!void {
-        const pane = self.panes.get(pane_id) orelse return;
+        const pane = self.panes.get(pane_id) orelse return self.hydratePausedPanes();
+        if (pane.hydration_pausing) {
+            // The other panes paused with it go on without it.
+            pane.hydration_pausing = false;
+            try self.hydratePausedPanes();
+        }
         if (refused) pane.hydration_refusals +|= 1;
         pane.awaiting_recheck = true;
         if (self.hydration_recheck_queued) return;
@@ -4507,6 +4605,8 @@ const Command = union(enum) {
             .pane_history => |capture| capture.id,
             .pane_saved_visible, .pane_visible => |capture| capture.id,
             .pane_pending => |id| id,
+            // A recapture's pause has its refresh pane and never gets here.
+            .pane_pause => |id| id,
             else => null,
         };
     }
@@ -5443,7 +5543,7 @@ test "reattach clears pause state" {
 }
 
 test "pause during initial hydration is continued once shown" {
-    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
     defer viewer.deinit();
     _ = viewer.next(.handshake_ok);
     _ = viewer.next(.{ .tmux = .{ .session_changed = .{ .id = 1, .name = "s" } } });
@@ -5487,7 +5587,7 @@ test "pause during initial hydration is continued once shown" {
 }
 
 test "initial hydration captures the shown pane first, then its window, then the rest" {
-    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
     defer viewer.deinit();
     _ = viewer.next(.handshake_ok);
     _ = viewer.next(.{ .tmux = .{ .session_changed = .{ .id = 1, .name = "s" } } });
@@ -5945,9 +6045,7 @@ test "direct viewer accepts only the server attach block" {
 }
 
 test "session changed resets state" {
-    var viewer = try Viewer.init(testing.io, testing.allocator, .{
-        .history_line_limit = 2_000,
-    });
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{ .history_line_limit = 2_000, .pause_before_hydration = false });
     defer viewer.deinit();
 
     try testViewer(&viewer, &.{
@@ -6121,9 +6219,7 @@ test "initial session name allocation failure is atomic" {
 }
 
 test "initial flow" {
-    var viewer = try Viewer.init(testing.io, testing.allocator, .{
-        .history_line_limit = 2_000,
-    });
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{ .history_line_limit = 2_000, .pause_before_hydration = false });
     defer viewer.deinit();
     var pre_topology_prefix = [_]u8{0xE2};
 
@@ -6737,7 +6833,7 @@ test "zoomed geometry follows visible layout" {
 }
 
 test "layout change" {
-    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
     defer viewer.deinit();
     var undiscovered_prefix = [_]u8{0xE2};
 
@@ -6884,7 +6980,7 @@ test "layout_change emits a new group while another group is pending" {
 }
 
 test "layout_change returns command when queue was empty" {
-    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
     defer viewer.deinit();
 
     try testViewer(&viewer, &.{
@@ -7176,7 +7272,7 @@ test "unlinked_window_close preserves an in-flight command group" {
 }
 
 test "window_add queues list_windows when queue empty" {
-    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
     defer viewer.deinit();
 
     try testViewer(&viewer, &.{
@@ -7238,7 +7334,7 @@ test "window_add queues list_windows when queue empty" {
 }
 
 test "window_add emits list_windows while another group is pending" {
-    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
     defer viewer.deinit();
 
     try testViewer(&viewer, &.{
@@ -7633,6 +7729,17 @@ fn testOutput(viewer: *Viewer, pane_id: usize, comptime data: []const u8) void {
     _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = pane_id, .data = &buffer } } });
 }
 
+/// The first command group with a member containing `needle`.
+fn testCommandContaining(actions: []const Viewer.Action, needle: []const u8) ?Viewer.CommandGroup {
+    for (actions) |action| switch (action) {
+        .command => |group| for (group.members) |m| {
+            if (std.mem.indexOf(u8, m, needle) != null) return group;
+        },
+        else => {},
+    };
+    return null;
+}
+
 fn testCommandWith(actions: []const Viewer.Action, member: []const u8) ?Viewer.CommandGroup {
     for (actions) |action| switch (action) {
         .command => |group| for (group.members) |m| {
@@ -7858,7 +7965,7 @@ fn expectLayoutPanesTracked(viewer: *const Viewer, layout: Layout) !void {
 }
 
 test "client resize tracks a pane its samples show before its layout change" {
-    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
     defer viewer.deinit();
     viewer.state = .command_queue;
     viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
@@ -7950,6 +8057,127 @@ test "client resize recaptures panes whose output may have passed the reply" {
     } } });
     try testing.expect(testCommandWith(switched, "refresh-client -A '%2:pause'") != null);
     try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, hidden.phase);
+}
+
+test "first hydration on tmux 3.2 pauses the pane and replays output that postdates its snapshot" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    _ = viewer.next(.handshake_ok);
+    _ = viewer.next(.{ .tmux = .{ .session_changed = .{ .id = 1, .name = "s" } } });
+    _ = testComplete(&viewer, "3.5a");
+    const listed = testComplete(&viewer, "$1 @0 1 %0 50 41 " ++ test_zoomed_layouts[0] ++ " " ++
+        test_zoomed_layouts[0] ++ " zero");
+    _ = testComplete(&viewer, ""); // pause-after
+
+    // The pause goes out alone: no capture until tmux has paused the pane.
+    try testing.expect(testCommandWith(listed, "refresh-client -A '%0:pause'") != null);
+    try testing.expect(testCommandContaining(listed, "capture-pane") == null);
+    const pane = viewer.panes.get(0).?;
+    try testing.expectEqual(Viewer.Pane.Phase.initial_hydrating, pane.phase);
+
+    // Output before the pause took effect is in the snapshot.
+    testOutput(&viewer, 0, "early");
+    const paused = testComplete(&viewer, "");
+    const group = testCommandWith(paused, "refresh-client -A '%0:continue'").?;
+    try testing.expect(std.mem.startsWith(u8, group.members[0], "list-panes"));
+    try testing.expectEqualStrings("refresh-client -A '%0:continue'", group.members[group.members.len - 1]);
+
+    // tmux says it paused the pane: the hydration asked for that, so the pane
+    // isn't behind.
+    _ = viewer.next(.{ .tmux = .{ .pause = 0 } });
+    try testing.expect(!pane.flow_paused and !pane.stale);
+
+    // Output after the pause postdates the snapshot, even if it arrives first.
+    testOutput(&viewer, 0, "LATE");
+    _ = testComplete(&viewer, "%0;50;41;4;0;1;block;;0;0;0;0;0;1;0;0;0;0;0;0;0;0;0;0;40;;zsh;/tmp");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "SNAP");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+    _ = viewer.next(.{ .tmux = .{ .@"continue" = 0 } });
+
+    try testing.expect(viewer.command_queue.empty());
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    try testing.expect(!pane.flow_paused and !pane.stale);
+    const contents = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("SNAPLATE", contents);
+}
+
+test "an upload split by a first hydration's pause leaves the pane out of the upload" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    _ = viewer.next(.handshake_ok);
+    _ = viewer.next(.{ .tmux = .{ .session_changed = .{ .id = 1, .name = "s" } } });
+    _ = testComplete(&viewer, "3.5a");
+    _ = testComplete(&viewer, "$1 @0 1 %0 50 41 " ++ test_zoomed_layouts[0] ++ " " ++
+        test_zoomed_layouts[0] ++ " zero");
+    _ = testComplete(&viewer, ""); // pause-after
+    const pane = viewer.panes.get(0).?;
+
+    // The upload starts before the pause: covered by the snapshot, which
+    // holds no picture.
+    var first = testKittyChunk("a=T,U=1,i=7,q=2,f=24,s=2,v=1,m=1;AAAA");
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 0, .data = &first } } });
+    _ = testComplete(&viewer, "");
+    _ = viewer.next(.{ .tmux = .{ .pause = 0 } });
+    try testing.expect(!pane.kitty.upload_open and !pane.flow_paused);
+
+    // tmux dropped the middle; the upload's last chunk comes after the
+    // continue, before the pending reply.
+    var last = testKittyChunk("m=0;AAAA");
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 0, .data = &last } } });
+    var answered: std.ArrayList(Viewer.Action) = .empty;
+    defer answered.deinit(testing.allocator);
+    for ([_][]const u8{
+        "%0;50;41;0;0;1;block;;0;0;0;0;0;1;0;0;0;0;0;0;0;0;0;0;40;;zsh;/tmp", "", "", "SNAP", "", "",
+    }) |reply| try answered.appendSlice(testing.allocator, testComplete(&viewer, reply));
+
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    try testing.expect(!pane.kitty.upload_open);
+    try testing.expect(testCommandWith(answered.items, "refresh-client -f pause-after=300") == null);
+    try testing.expect(pane.terminal_owner.terminal.screens.active.kitty_images.images.get(7) == null);
+    try testing.expect(viewer.state != .defunct);
+}
+
+test "first hydration on tmux 3.2 captures the panes it paused once every pause has replied" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    _ = viewer.next(.handshake_ok);
+    _ = viewer.next(.{ .tmux = .{ .session_changed = .{ .id = 1, .name = "s" } } });
+    _ = testComplete(&viewer, "3.5a");
+    const listed = testComplete(&viewer, "$1 @0 1 %0 50 41 " ++ test_split_layouts[0] ++ " " ++
+        test_split_layouts[0] ++ " zero");
+    _ = testComplete(&viewer, ""); // pause-after
+    const pauses = testCommandWith(listed, "refresh-client -A '%0:pause'").?;
+    try testing.expectEqual(2, pauses.members.len);
+
+    // The first pause alone sends nothing.
+    try expectNoCommand(testComplete(&viewer, ""));
+    const group = testCommandContaining(testComplete(&viewer, ""), "capture-pane").?;
+    const last = group.members.len;
+    try testing.expectEqualStrings("refresh-client -A '%0:continue'", group.members[last - 2]);
+    try testing.expectEqualStrings("refresh-client -A '%1:continue'", group.members[last - 1]);
+}
+
+test "a pane that closed before its hydration pause leaves the others to hydrate" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    _ = viewer.next(.handshake_ok);
+    _ = viewer.next(.{ .tmux = .{ .session_changed = .{ .id = 1, .name = "s" } } });
+    _ = testComplete(&viewer, "3.5a");
+    _ = testComplete(&viewer, "$1 @0 1 %0 50 41 " ++ test_split_layouts[0] ++ " " ++
+        test_split_layouts[0] ++ " zero");
+    _ = testComplete(&viewer, ""); // pause-after
+
+    // tmux paused pane 0, refused pane 1's pause: pane 0's captures go out,
+    // and pane 1 waits for tmux to list the session's panes.
+    try expectNoCommand(testComplete(&viewer, ""));
+    _ = viewer.next(.{ .command_complete = .failure });
+    try testing.expect(viewer.panes.get(1).?.awaiting_recheck);
+    try testing.expect(!viewer.panes.get(0).?.hydration_paused);
+    try testing.expect(!viewer.command_queue.empty());
 }
 
 test "paused recapture replays output that postdates the snapshot" {
@@ -8375,9 +8603,18 @@ fn testAttach(
     _ = viewer.next(.{ .tmux = .{ .session_changed = .{ .id = 1, .name = "s" } } });
     _ = testComplete(viewer, version);
     _ = testComplete(viewer, list_windows);
-    if (viewer.isAtLeastTmux32()) _ = testComplete(viewer, ""); // pause-after
+    const paused = viewer.isAtLeastTmux32();
+    if (paused) _ = testComplete(viewer, ""); // pause-after
+    // tmux 3.2 or later: each new pane's pause, before its captures.
+    if (paused) for (0..viewer.panes.count()) |_| {
+        _ = testComplete(viewer, "");
+    };
     _ = testComplete(viewer, pane_state);
     for (0..viewer.panes.count() * 4) |_| _ = testComplete(viewer, "");
+    // ... and each pane's continue after them.
+    if (paused) for (0..viewer.panes.count()) |_| {
+        _ = testComplete(viewer, "");
+    };
     try testing.expect(viewer.command_queue.empty());
     for (viewer.panes.values()) |pane| try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
 }
