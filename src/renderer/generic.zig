@@ -11,7 +11,6 @@ const os = @import("../os/main.zig");
 const terminal = @import("../terminal/main.zig");
 const renderer = @import("../renderer.zig");
 const math = @import("../math.zig");
-const Surface = @import("../Surface.zig");
 const link = @import("link.zig");
 const cellpkg = @import("cell.zig");
 const noMinContrast = cellpkg.noMinContrast;
@@ -19,6 +18,9 @@ const constraintWidth = cellpkg.constraintWidth;
 const isCovering = cellpkg.isCovering;
 const rowNeverExtendBg = @import("row.zig").neverExtendBg;
 const Overlay = @import("Overlay.zig");
+const remux_frame_rows = @import("../remux/frame_rows.zig");
+const remux_predict = @import("../remux/predict.zig");
+const rest_links = @import("../remux/rest_links.zig");
 const imagepkg = @import("image.zig");
 const ImageState = imagepkg.State;
 const shadertoy = @import("shadertoy.zig");
@@ -47,6 +49,214 @@ const DisplayLink = switch (builtin.target.os.tag) {
 };
 
 const log = std.log.scoped(.generic_renderer);
+
+/// Return the grid represented by the current CPU cell contents, excluding
+/// the optional fractional-scroll row only when those contents are known to
+/// match the current render state. During an asynchronous resize, the cell
+/// contents remain the source of truth for padding geometry.
+fn visibleRenderGrid(
+    cells_size: renderer.GridSize,
+    state: *const terminal.RenderState,
+    render_rows: terminal.size.CellCountInt,
+) renderer.GridSize {
+    return visibleRenderGridBelow(cells_size, state, render_rows, 0);
+}
+
+/// As `visibleRenderGrid`, but host bottom overscan rows (see
+/// `overscanBelow`) are part of the visible grid: only the fractional
+/// scroll row past them is clipped.
+fn visibleRenderGridBelow(
+    cells_size: renderer.GridSize,
+    state: *const terminal.RenderState,
+    render_rows: terminal.size.CellCountInt,
+    bottom_rows: terminal.size.CellCountInt,
+) renderer.GridSize {
+    return visibleRenderGridOverscan(cells_size, state, render_rows, 0, bottom_rows);
+}
+
+/// As `visibleRenderGridBelow`, with `top_rows` host rows drawn above the
+/// canonical grid (see `top_overscan_rows`) also part of the visible grid.
+fn visibleRenderGridOverscan(
+    cells_size: renderer.GridSize,
+    state: *const terminal.RenderState,
+    render_rows: terminal.size.CellCountInt,
+    top_rows: terminal.size.CellCountInt,
+    bottom_rows: terminal.size.CellCountInt,
+) renderer.GridSize {
+    var result = cells_size;
+    if (result.columns == state.cols and
+        result.rows == render_rows and
+        render_rows > state.rows)
+    {
+        result.rows = @min(render_rows, top_rows +| state.rows +| bottom_rows);
+    }
+    return result;
+}
+
+/// The first `row_data` index (and cell row) that holds a row when
+/// `top_rows` host rows are requested above the viewport. The rows above
+/// it have no history to show: they stay blank, so the canonical grid
+/// always starts at cell row `top_rows`.
+fn firstTopOverscanRow(
+    state: *const terminal.RenderState,
+    top_rows: terminal.size.CellCountInt,
+) usize {
+    return @as(usize, top_rows) -| state.overscan.above;
+}
+
+/// The links at rest on every row a frame draws: the host's overscan rows
+/// above and below the viewport too, so a link that starts in them is whole.
+/// `cells` are keyed by `row_data` index (the cell row); `wraps` are the
+/// first and last `row_data` index of each link that spans rows.
+fn restLinks(arena: Allocator, state: *const terminal.RenderState) !struct {
+    cells: terminal.RenderState.CellSet,
+    wraps: []const [2]usize,
+} {
+    const row_slice = state.row_data.slice();
+    const range = state.rowDataRange();
+    const first = range.start;
+    const count = @min(range.end, row_slice.len) -| first;
+    const row_cells = row_slice.items(.cells)[first..][0..count];
+    const row_raws = row_slice.items(.raw)[first..][0..count];
+
+    const grid = try arena.alloc([]u21, count);
+    for (grid, row_cells) |*row, *cells| {
+        row.* = try arena.alloc(u21, state.cols);
+        @memset(row.*, ' ');
+        const raws = cells.slice().items(.raw);
+        for (raws[0..@min(raws.len, state.cols)], 0..) |raw, x| {
+            row.*[x] = if (raw.wide == .spacer_tail)
+                rest_links.spacer
+            else switch (raw.codepoint()) {
+                0 => ' ',
+                else => |c| c,
+            };
+        }
+    }
+
+    // The first row drawn may go on from a row above it that isn't drawn:
+    // Ghostty wrapped it there, or there is history above (a program may
+    // have wrapped it with an indent). A link starting that row may be
+    // only the end of one, and an address's tail reads as a path, so it
+    // stays plain. With overscan short of the request, the first row drawn
+    // is history's first, and nothing is above it.
+    const continues_above = count > 0 and (row_raws[0].wrap_continuation or
+        (state.overscan_request.above > 0 and state.overscan.above == state.overscan_request.above));
+
+    const spans = try rest_links.find(arena, grid);
+    var set: terminal.RenderState.CellSet = .empty;
+    var wraps: std.ArrayList([2]usize) = .empty;
+    for (spans) |span| {
+        if (continues_above and rest_links.startsRow(grid, span)) continue;
+        var row = span.start.row;
+        var col = span.start.col;
+        while (true) {
+            if (grid[row][col] != ' ') try set.put(arena, .{ .x = @intCast(col), .y = @intCast(first + row) }, {});
+            if (row == span.end.row and col == span.end.col) break;
+            col += 1;
+            if (col == state.cols) {
+                row += 1;
+                col = 0;
+            }
+        }
+        if (span.end.row > span.start.row) try wraps.append(arena, .{ first + span.start.row, first + span.end.row });
+    }
+    return .{ .cells = set, .wraps = wraps.items };
+}
+
+const ScreenSizeUniformInputs = struct {
+    screen: renderer.ScreenSize,
+    padding: renderer.Padding,
+    cell: renderer.CellSize,
+    visible_grid: renderer.GridSize,
+};
+
+fn screenSizeUniformInputs(
+    size: renderer.Size,
+    cells_size: renderer.GridSize,
+    state: *const terminal.RenderState,
+    render_rows: terminal.size.CellCountInt,
+) ScreenSizeUniformInputs {
+    return screenSizeUniformInputsBelow(size, cells_size, state, render_rows, 0);
+}
+
+fn screenSizeUniformInputsBelow(
+    size: renderer.Size,
+    cells_size: renderer.GridSize,
+    state: *const terminal.RenderState,
+    render_rows: terminal.size.CellCountInt,
+    bottom_rows: terminal.size.CellCountInt,
+) ScreenSizeUniformInputs {
+    return screenSizeUniformInputsOverscan(size, cells_size, state, render_rows, 0, bottom_rows);
+}
+
+fn screenSizeUniformInputsOverscan(
+    size: renderer.Size,
+    cells_size: renderer.GridSize,
+    state: *const terminal.RenderState,
+    render_rows: terminal.size.CellCountInt,
+    top_rows: terminal.size.CellCountInt,
+    bottom_rows: terminal.size.CellCountInt,
+) ScreenSizeUniformInputs {
+    return .{
+        .screen = size.screen,
+        .padding = size.padding,
+        .cell = size.cell,
+        .visible_grid = visibleRenderGridOverscan(cells_size, state, render_rows, top_rows, bottom_rows),
+    };
+}
+
+/// The overscan rows to request below the viewport. Fractional scrolling
+/// draws the row below the viewport, so request it once scrolled by part of
+/// a row and keep it until the viewport is back at the bottom: crossing a
+/// whole row mid-scroll then keeps the row instead of freeing and rebuilding
+/// it. A renderer that never scrolls by part of a row requests none, as
+/// upstream does.
+///
+/// `bottom_rows` are presentation rows the host draws under its own chrome
+/// below the canonical grid. While scrolled back they show the history
+/// below the viewport, so request that many more; at the bottom there is
+/// nothing below and they stay blank.
+fn overscanBelow(
+    requested: terminal.size.CellCountInt,
+    scroll_cell_offset: f64,
+    at_bottom: bool,
+) terminal.size.CellCountInt {
+    return overscanBelowHost(requested, scroll_cell_offset, at_bottom, 0);
+}
+
+fn overscanBelowHost(
+    requested: terminal.size.CellCountInt,
+    scroll_cell_offset: f64,
+    at_bottom: bool,
+    bottom_rows: terminal.size.CellCountInt,
+) terminal.size.CellCountInt {
+    const fractional: terminal.size.CellCountInt = if (scroll_cell_offset > 0) 1 else 0;
+    if (scroll_cell_offset > 0) return @max(1, bottom_rows + fractional);
+    if (at_bottom) return 0;
+    return @max(requested, bottom_rows);
+}
+
+/// RenderState reports no cursor in its overscan rows. Fractional scrolling
+/// draws the overscan row below the viewport, so while that row is drawn,
+/// report a cursor in it the way RenderState reports one in the viewport.
+fn cursorInRowBelow(
+    state: *const terminal.RenderState,
+    screen: *terminal.Screen,
+) ?terminal.RenderState.Cursor.Viewport {
+    if (state.cursor.viewport != null or state.overscan.below == 0) return null;
+    const pin = state.row_data.items(.pin)[state.viewportStart() + state.rows];
+    if (pin.node != screen.cursor.page_pin.node or
+        pin.y != screen.cursor.page_pin.y) return null;
+    return .{
+        .x = screen.cursor.x,
+        .y = state.rows,
+        .wide_tail = if (screen.cursor.x > 0)
+            screen.cursorCellLeft(1).wide == .wide
+        else
+            false,
+    };
+}
 
 /// Create a renderer type with the provided graphics API wrapper.
 ///
@@ -118,8 +328,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// The configuration we need derived from the main config.
         config: DerivedConfig,
 
-        /// The mailbox for communicating with the window.
-        surface_mailbox: apprt.surface.Mailbox,
+        /// Renderer-originated events delivered to the owning surface.
+        event_sink: renderer.EventSink,
 
         /// The latest exported frame ready to be consumed by an apprt
         /// who needs to manually composite the frame with UI elements.
@@ -169,6 +379,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         search_selected_match: ?renderer.Message.SearchMatch,
         search_matches_dirty: bool,
 
+        /// The cells of the links coloured at rest this frame (viewport
+        /// coordinates), set only while the cells are rebuilt.
+        remux_rest_links: terminal.RenderState.CellSet = .empty,
+
+        /// The viewport rows of each link at rest that spans rows, last
+        /// frame: a change to one row redraws them all.
+        remux_rest_link_rows: std.ArrayList([2]usize) = .empty,
+
         /// The current set of cells to render. This is rebuilt on every frame
         /// but we keep this around so that we don't reallocate. Each set of
         /// cells goes into a separate shader.
@@ -187,6 +405,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// The current GPU uniform values.
         uniforms: shaderpkg.Uniforms,
+
+        /// Inputs used to derive the current screen-size uniforms. The cell
+        /// contents can catch up after an asynchronous surface resize, so the
+        /// surface pixel size alone is not sufficient invalidation.
+        screen_size_uniform_inputs: ScreenSizeUniformInputs = undefined,
 
         /// Custom shader uniform values.
         custom_shader_uniforms: shadertoy.Uniforms,
@@ -273,6 +496,29 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// The render state we update per loop.
         terminal_state: terminal.RenderState = .empty,
+
+        /// The rows drawn from `terminal_state`: its viewport rows, plus
+        /// its overscan row below while scrolled by part of a row.
+        render_rows: terminal.size.CellCountInt = 0,
+
+        /// Remux: the cursor as of the cells last rebuilt (frame_rows.zig).
+        remux_cursor: remux_frame_rows.Cursor = .{},
+        /// Remux: the typed-text guesses drawn with the cells last rebuilt
+        /// (predict.zig), copied with the terminal state.
+        remux_prediction: remux_predict.Overlay = .{},
+        /// The viewport row of the active area's top row as of that copy,
+        /// or null while the cursor is out of view (guesses are not drawn).
+        remux_prediction_top: ?isize = null,
+        /// Presentation rows the host draws below the canonical grid, under
+        /// its own chrome. See `overscanBelow`.
+        bottom_overscan_rows: terminal.size.CellCountInt = 0,
+        /// Presentation rows the host draws above the canonical grid, under
+        /// its own chrome. They show the history above the viewport when
+        /// there is any and are blank otherwise. They are the first cell
+        /// rows, so every cell row (and `terminal_state.cursor.viewport.y`
+        /// once updated) is the `row_data` index: `top_overscan_rows` plus
+        /// the viewport y.
+        top_overscan_rows: terminal.size.CellCountInt = 0,
 
         /// The number of frames since the last terminal state reset.
         /// We reset the terminal state after ~100,000 frames (about 10 to
@@ -602,6 +848,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             foreground: terminal.color.RGB,
             selection_background: ?configpkg.Config.TerminalColor,
             selection_foreground: ?configpkg.Config.TerminalColor,
+            remux_links_at_rest: bool,
             search_background: configpkg.Config.TerminalColor,
             search_foreground: configpkg.Config.TerminalColor,
             search_selected_background: configpkg.Config.TerminalColor,
@@ -680,6 +927,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                     .selection_background = config.@"selection-background",
                     .selection_foreground = config.@"selection-foreground",
+                    .remux_links_at_rest = config.@"remux-links-at-rest",
                     .search_background = config.@"search-background",
                     .search_foreground = config.@"search-foreground",
                     .search_selected_background = config.@"search-selected-background",
@@ -743,7 +991,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             var result: Self = .{
                 .alloc = alloc,
                 .config = options.config,
-                .surface_mailbox = options.surface_mailbox,
+                .event_sink = options.event_sink,
                 .grid_metrics = font_critical.metrics,
                 .size = options.size,
                 .focused = true,
@@ -766,6 +1014,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .screen_size = undefined,
                     .padding_extend = .{},
                     .min_contrast = options.config.min_contrast,
+                    .scroll_cell_offset = 0,
                     .cursor_pos = .{ std.math.maxInt(u16), std.math.maxInt(u16) },
                     .cursor_color = undefined,
                     .bg_color = .{
@@ -844,6 +1093,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // shaders. Those are freed with `releaseGpuResources`.
 
             if (self.overlay) |*overlay| overlay.deinit(self.alloc);
+            self.remux_rest_link_rows.deinit(self.alloc);
             self.terminal_state.deinit(self.alloc);
             if (self.search_selected_match) |*m| m.arena.deinit();
             if (self.search_matches) |*m| m.arena.deinit();
@@ -901,7 +1151,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         }
 
         /// Callback called by renderer.Thread when it begins.
-        pub fn threadEnter(self: *Self, surface: *apprt.Surface) !void {
+        pub fn threadEnter(self: *Self, surface: *apprt.RendererSurface) !void {
             // If our API has to do things on thread enter, let it.
             if (@hasDecl(GraphicsAPI, "threadEnter")) {
                 try self.api.threadEnter(surface);
@@ -1402,6 +1652,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 mouse: renderer.State.Mouse,
                 preedit: ?renderer.State.Preedit,
                 scrollbar: terminal.Scrollbar,
+                scroll_cell_offset: f64,
                 overlay_features: []const Overlay.Feature,
             };
 
@@ -1426,6 +1677,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     return;
                 }
 
+                var scroll_cell_offset = state.scroll_cell_offset;
+
                 // If scroll-to-bottom on output is enabled, check if the final line
                 // changed by comparing the bottom-right pin. If the node pointer or
                 // y offset changed, new content was added to the screen.
@@ -1444,6 +1697,36 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                     // Scroll
                     state.terminal.scrollViewport(.bottom);
+                    state.scroll_cell_offset = 0;
+                    scroll_cell_offset = 0;
+                }
+
+                // Remux: output that took the bottom's top row past the
+                // embedder's follow limit stops the viewport at the limit's
+                // row, so this frame is drawn there rather than at the bottom.
+                if (state.remux_follow_limit) |limit| {
+                    if (limit.apply(state.terminal)) {
+                        state.scroll_cell_offset = 0;
+                        scroll_cell_offset = 0;
+                    }
+                }
+
+                // Get our scrollbar out of the terminal. PageList caches this
+                // geometry, and RenderState reuses it below when it needs to
+                // bound the optional extra row.
+                //
+                // Fractional scrolling only has a row below the viewport
+                // while the whole-row viewport is not at canonical bottom.
+                // Establish that invariant under the same lock before asking
+                // RenderState to materialize its one optional extra row.
+                const scrollbar = state.terminal.screens.active.pages.scrollbar();
+                const max_scroll_row = if (scrollbar.total > scrollbar.len)
+                    scrollbar.total - scrollbar.len
+                else
+                    0;
+                if (scrollbar.offset >= max_scroll_row) {
+                    state.scroll_cell_offset = 0;
+                    scroll_cell_offset = 0;
                 }
 
                 // Advance any running Kitty graphics animations to the
@@ -1481,23 +1764,70 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // denormalization) is deferred to the endUpdate call
                 // outside of this critical section, keeping our lock
                 // hold time as short as possible.
+                //
+                // Set the overscan request before every update: the state
+                // can be reset to empty (see max_terminal_state_frame_count).
+                self.terminal_state.overscan_request = .{
+                    .above = self.top_overscan_rows,
+                    .below = overscanBelowHost(
+                        self.terminal_state.overscan_request.below,
+                        scroll_cell_offset,
+                        scrollbar.offset >= max_scroll_row,
+                        self.bottom_overscan_rows,
+                    ),
+                };
                 try self.terminal_state.beginUpdate(
                     self.alloc,
                     state.terminal,
                 );
+                self.render_rows = self.terminal_state.rows;
+                if (scroll_cell_offset > 0 or self.bottom_overscan_rows > 0) {
+                    self.render_rows += self.terminal_state.overscan.below;
+                    if (cursorInRowBelow(
+                        &self.terminal_state,
+                        state.terminal.screens.active,
+                    )) |viewport| self.terminal_state.cursor.viewport = viewport;
+                }
+                // Top overscan rows come first: from here on a cursor row
+                // is a cell row (the `row_data` index), not a viewport y.
+                if (self.top_overscan_rows > 0) {
+                    self.render_rows += self.top_overscan_rows;
+                    if (self.terminal_state.cursor.viewport) |*vp| vp.y += self.top_overscan_rows;
+                }
+
+                // Remux: copy the predicted echo with the cells it covers.
+                // Guesses are drawn on top of rebuilt rows, so while there
+                // are any (and on the frame they go) every row is rebuilt.
+                if (state.remux_prediction) |overlay| remux: {
+                    const had = self.remux_prediction.len > 0;
+                    if (overlay.generation != self.remux_prediction.generation) {
+                        self.remux_prediction = overlay.*;
+                        self.terminal_state.dirty = .full;
+                    }
+                    if (had or self.remux_prediction.len > 0) self.terminal_state.dirty = .full;
+                    const vp = self.terminal_state.cursor.viewport orelse {
+                        self.remux_prediction_top = null;
+                        break :remux;
+                    };
+                    const top = @as(isize, vp.y) - @as(isize, self.terminal_state.cursor.active.y);
+                    self.remux_prediction_top = top;
+
+                    // Draw the cursor where the typed keys will leave it.
+                    const c = self.remux_prediction.cursor orelse break :remux;
+                    const y = top + @as(isize, c.row);
+                    if (y < 0 or y >= self.render_rows or c.col >= self.terminal_state.cols) break :remux;
+                    self.terminal_state.cursor.viewport = .{
+                        .x = @intCast(c.col),
+                        .y = @intCast(y),
+                        .wide_tail = false,
+                    };
+                }
 
                 // If our terminal state is dirty at all we need to redo
                 // the viewport search.
                 if (self.terminal_state.dirty != .false) {
                     state.terminal.flags.search_viewport_dirty = true;
                 }
-
-                // Get our scrollbar out of the terminal. We synchronize
-                // the scrollbar read with frame data updates because this
-                // naturally limits the number of calls to this method (it
-                // can be expensive) and also makes it so we don't need another
-                // cross-thread mailbox message within the IO path.
-                const scrollbar = state.terminal.screens.active.pages.scrollbar();
 
                 // Get our preedit state
                 const preedit: ?renderer.State.Preedit = preedit: {
@@ -1557,6 +1887,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .mouse = state.mouse,
                     .preedit = preedit,
                     .scrollbar = scrollbar,
+                    .scroll_cell_offset = scroll_cell_offset,
                     .overlay_features = overlay_features,
                 };
             };
@@ -1577,6 +1908,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             ) catch |err| {
                 log.warn("error searching for regex links err={}", .{err});
             };
+
+            if (self.config.remux_links_at_rest) self.findRestLinks(arena_alloc) catch |err| {
+                log.warn("error finding links at rest err={}", .{err});
+                self.remux_rest_links = .empty;
+            };
+            defer self.remux_rest_links = .empty;
 
             // Clear our highlight state and update.
             if (self.search_matches_dirty or self.terminal_state.dirty != .false) {
@@ -1646,6 +1983,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             {
                 self.draw_mutex.lockUncancelable(global.io());
                 defer self.draw_mutex.unlock(global.io());
+
+                self.uniforms.scroll_cell_offset =
+                    @floatCast(critical.scroll_cell_offset);
 
                 // Build our GPU cells
                 self.rebuildCells(
@@ -1743,13 +2083,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         ) !bool {
             // After the graphics API is complete (so we defer) we want to
             // update our scrollbar state.
-            defer if (self.scrollbar_dirty) {
-                // Fail instantly if the surface mailbox if full, we'll just
-                // get it on the next frame.
-                if (self.surface_mailbox.push(.{
-                    .scrollbar = self.scrollbar,
-                }, .instant) > 0) self.scrollbar_dirty = false;
-            };
+            defer emitScrollbar(
+                self.event_sink,
+                self.scrollbar,
+                &self.scrollbar_dirty,
+            );
 
             // Let our graphics API do any bookkeeping, etc.
             // that it needs to do before / after `drawFrame`.
@@ -1847,8 +2185,18 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .width = surface_size.width,
                     .height = surface_size.height,
                 };
-                self.updateScreenSizeUniforms();
             }
+            if (!std.meta.eql(
+                self.screen_size_uniform_inputs,
+                screenSizeUniformInputsOverscan(
+                    self.size,
+                    self.cells.size,
+                    &self.terminal_state,
+                    self.render_rows,
+                    self.top_overscan_rows,
+                    self.bottom_overscan_rows,
+                ),
+            )) self.updateScreenSizeUniforms();
 
             // If this frame's target isn't the correct size, or the target
             // config has changed (such as when the blending mode changes),
@@ -1876,7 +2224,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Setup our frame data
             try frame.uniforms.sync(&.{self.uniforms});
-            try frame.cells_bg.sync(self.cells.bg_cells);
+            try frame.cells_bg.sync(self.cells.activeBackgroundCells());
             const fg_count = try frame.cells.syncFromArrayLists(self.cells.fg_rows);
 
             // If our background image buffer has changed, sync it.
@@ -1903,6 +2251,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 frame.color_modified = self.font_grid.atlas_color.modified.load(.monotonic);
                 try self.syncAtlasTexture(&self.font_grid.atlas_color, &frame.color);
             }
+
+            // Remux: the frame's rows travel with it to the layer that shows it.
+            if (@hasField(@TypeOf(frame.target), "frame_rows")) frame.target.frame_rows = remux_frame_rows.ofRenderer(self);
 
             // Get a frame context from the graphics API.
             var frame_ctx = try self.api.beginFrame(self, &frame.target);
@@ -1953,6 +2304,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     &self.api,
                     self.shaders.pipelines.image,
                     &pass,
+                    frame.uniforms.buffer,
                     .kitty_below_bg,
                 );
 
@@ -1969,6 +2321,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     &self.api,
                     self.shaders.pipelines.image,
                     &pass,
+                    frame.uniforms.buffer,
                     .kitty_below_text,
                 );
 
@@ -1996,6 +2349,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     &self.api,
                     self.shaders.pipelines.image,
                     &pass,
+                    frame.uniforms.buffer,
                     .kitty_above_text,
                 );
 
@@ -2005,6 +2359,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     &self.api,
                     self.shaders.pipelines.image,
                     &pass,
+                    frame.uniforms.buffer,
                     .overlay,
                 );
             }
@@ -2054,9 +2409,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 // Our health value changed, so we notify the surface so that it
                 // can do something about it.
-                _ = self.surface_mailbox.push(.{
-                    .renderer_health = health,
-                }, .{ .forever = {} });
+                self.event_sink.rendererHealth(health);
             }
 
             // Always release our semaphore. The swap chain is
@@ -2246,6 +2599,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         }
 
         /// Resize the screen.
+        pub fn setBottomOverscanRows(self: *Self, rows: terminal.size.CellCountInt) void {
+            self.bottom_overscan_rows = rows;
+        }
+
+        pub fn setTopOverscanRows(self: *Self, rows: terminal.size.CellCountInt) void {
+            self.top_overscan_rows = rows;
+        }
+
         pub fn setScreenSize(
             self: *Self,
             size: renderer.Size,
@@ -2269,27 +2630,29 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         ///
         /// Caller must hold the draw mutex.
         fn updateScreenSizeUniforms(self: *Self) void {
-            const terminal_size = self.size.terminal();
+            const inputs = screenSizeUniformInputsOverscan(
+                self.size,
+                self.cells.size,
+                &self.terminal_state,
+                self.render_rows,
+                self.top_overscan_rows,
+                self.bottom_overscan_rows,
+            );
+            const terminal_size = inputs.screen.subPadding(inputs.padding);
 
             // Blank space around the grid.
-            const blank: renderer.Padding = self.size.screen.blankPadding(
-                self.size.padding,
-                .{
-                    .columns = self.cells.size.columns,
-                    .rows = self.cells.size.rows,
-                },
-                .{
-                    .width = self.grid_metrics.cell_width,
-                    .height = self.grid_metrics.cell_height,
-                },
-            ).add(self.size.padding);
+            const blank = inputs.screen.blankPadding(
+                inputs.padding,
+                inputs.visible_grid,
+                inputs.cell,
+            ).add(inputs.padding);
 
             // Setup our uniforms
             self.uniforms.projection_matrix = @bitCast(math.ortho2d(
-                -1 * @as(f32, @floatFromInt(self.size.padding.left)),
-                @floatFromInt(terminal_size.width + self.size.padding.right),
-                @floatFromInt(terminal_size.height + self.size.padding.bottom),
-                -1 * @as(f32, @floatFromInt(self.size.padding.top)),
+                -1 * @as(f32, @floatFromInt(inputs.padding.left)),
+                @floatFromInt(terminal_size.width + inputs.padding.right),
+                @floatFromInt(terminal_size.height + inputs.padding.bottom),
+                -1 * @as(f32, @floatFromInt(inputs.padding.top)),
             ));
             self.uniforms.grid_padding = .{
                 @floatFromInt(blank.top),
@@ -2298,9 +2661,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 @floatFromInt(blank.left),
             };
             self.uniforms.screen_size = .{
-                @floatFromInt(self.size.screen.width),
-                @floatFromInt(self.size.screen.height),
+                @floatFromInt(inputs.screen.width),
+                @floatFromInt(inputs.screen.height),
             };
+            self.screen_size_uniform_inputs = inputs;
         }
 
         /// Update the background image vertex buffer (CPU-side).
@@ -2457,6 +2821,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const screen = self.size.screen;
             const padding = self.size.padding;
             const cell = self.size.cell;
+            const scroll_pixel_offset =
+                self.uniforms.scroll_cell_offset * @as(f32, @floatFromInt(cell.height));
 
             uniforms.resolution = .{
                 @floatFromInt(screen.width),
@@ -2506,12 +2872,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     pixel_y += @floatFromInt(cell.height);
                     pixel_y -= @floatFromInt(cursor.bearings[1]);
                     pixel_y += @floatFromInt(cursor.glyph_size[1]);
+                    pixel_y -= scroll_pixel_offset;
                 } else {
                     // If the Y direction is reversed though, we instead want
                     // the *top* edge of the cursor, which means we just need
                     // to subtract the cell height and add the Y bearing.
                     pixel_y -= @floatFromInt(cell.height);
                     pixel_y += @floatFromInt(cursor.bearings[1]);
+                    pixel_y += scroll_pixel_offset;
                 }
 
                 const new_cursor: [4]f32 = .{
@@ -2636,12 +3004,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const state: *terminal.RenderState = &self.terminal_state;
 
             const grid_size_diff =
-                self.cells.size.rows != state.rows or
+                self.cells.size.rows != self.render_rows or
                 self.cells.size.columns != state.cols;
 
             if (grid_size_diff) {
                 var new_size = self.cells.size;
-                new_size.rows = state.rows;
+                new_size.rows = self.render_rows;
                 new_size.columns = state.cols;
                 try self.cells.resize(self.alloc, new_size);
 
@@ -2689,9 +3057,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // the viewport is shorter than the cell contents buffer, we align
             // the top of the viewport with the top of the contents buffer.
             const row_len: usize = @min(
-                state.rows,
+                self.render_rows,
                 self.cells.size.rows,
             );
+            const first_row = firstTopOverscanRow(state, self.top_overscan_rows);
 
             // Determine our x/y range for preedit. We don't want to render anything
             // here because we will render the preedit separately.
@@ -2728,6 +3097,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             ) |y_usize, row, *cells, *dirty, selection, *highlights| {
                 const y: terminal.size.CellCountInt = @intCast(y_usize);
 
+                // Top overscan rows with no history above them hold no
+                // row (their entries are unused) and stay blank. A change
+                // in how many exist is a full rebuild, which cleared them.
+                if (y_usize < first_row) continue;
+
                 if (!rebuild) {
                     // Only rebuild if we are doing a full rebuild or this row is dirty.
                     if (!dirty.*) continue;
@@ -2756,6 +3130,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     self.cells.clear(y);
                 };
             }
+
+            self.remux_cursor = .of(state, preedit != null);
 
             // Setup our cursor rendering information.
             cursor: {
@@ -2913,6 +3289,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 }
             }
 
+            // Remux: the predicted echo, over the rows just rebuilt (all
+            // of them while there are guesses; see updateFrame).
+            if (self.remux_prediction_top) |top| {
+                for (self.remux_prediction.slice()) |g| {
+                    const y = top + @as(isize, g.row);
+                    if (y < 0 or y >= self.cells.size.rows or g.col >= self.cells.size.columns) continue;
+                    self.addPredictionCell(
+                        g.char,
+                        .{ .x = g.col, .y = @intCast(y) },
+                        state.colors.foreground,
+                    ) catch |err| {
+                        log.warn("error building prediction cell err={}", .{err});
+                    };
+                }
+            }
+
             // Update that our cells rebuilt
             self.cells_rebuilt = true;
 
@@ -2920,6 +3312,26 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // log.debug("rebuildCells complete cached_runs={}", .{
             //     self.font_shaper_cache.count(),
             // });
+        }
+
+        /// Find the links at rest on every row this frame draws (see
+        /// `restLinks`), and redraw every row of one that spans rows when
+        /// any of them, now or last frame, changed.
+        fn findRestLinks(self: *Self, arena: Allocator) !void {
+            const state = &self.terminal_state;
+            const found = try restLinks(arena, state);
+            const range = state.rowDataRange();
+            const all_dirty = state.row_data.items(.dirty);
+            for ([_][]const [2]usize{ found.wraps, self.remux_rest_link_rows.items }) |list| {
+                for (list) |rows| {
+                    if (rows[0] < range.start or rows[1] >= @min(range.end, all_dirty.len)) continue;
+                    const changed = std.mem.indexOfScalar(bool, all_dirty[rows[0] .. rows[1] + 1], true) != null;
+                    if (changed) @memset(all_dirty[rows[0] .. rows[1] + 1], true);
+                }
+            }
+            self.remux_rest_link_rows.clearRetainingCapacity();
+            try self.remux_rest_link_rows.appendSlice(self.alloc, found.wraps);
+            self.remux_rest_links = found.cells;
         }
 
         fn rebuildRow(
@@ -3107,11 +3519,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     cell,
                     &state.colors.palette,
                 );
-                const fg_style = style.fg(.{
-                    .default = state.colors.foreground,
-                    .palette = &state.colors.palette,
-                    .bold = self.config.bold_color,
-                });
+                const fg_style = fg_style: {
+                    // A link at rest, in text the program left uncoloured.
+                    if (style.fg_color == .none and
+                        self.remux_rest_links.contains(.{ .x = @intCast(x), .y = @intCast(y) }))
+                        break :fg_style state.colors.palette[6];
+                    break :fg_style style.fg(.{
+                        .default = state.colors.foreground,
+                        .palette = &state.colors.palette,
+                        .bold = self.config.bold_color,
+                    });
+                };
 
                 // The final background color for the cell.
                 const bg = switch (selected) {
@@ -3246,9 +3664,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // an underline, in which case use a double underline to
                 // distinguish them.
                 const underline: terminal.Attribute.Underline = underline: {
-                    if (links.contains(.{
+                    if (y >= self.top_overscan_rows and links.contains(.{
                         .x = @intCast(x),
-                        .y = @intCast(y),
+                        .y = @intCast(y - self.top_overscan_rows),
                     })) {
                         break :underline if (style.flags.underline == .single)
                             .double
@@ -3671,6 +4089,40 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
         }
 
+        /// Remux: one guessed character, in the foreground color with a
+        /// faint underline (60% alpha) that marks it as not yet echoed.
+        fn addPredictionCell(
+            self: *Self,
+            codepoint: u21,
+            coord: terminal.Coordinate,
+            screen_fg: terminal.color.RGB,
+        ) !void {
+            const render = (try self.font_grid.renderCodepoint(
+                self.alloc,
+                codepoint,
+                .regular,
+                .text,
+                .{
+                    .grid_metrics = self.grid_metrics,
+                    .thicken = self.config.font_thicken,
+                    .thicken_strength = self.config.font_thicken_strength,
+                },
+            )) orelse return;
+
+            try self.cells.add(self.alloc, .text, .{
+                .atlas = .grayscale,
+                .grid_pos = .{ @intCast(coord.x), @intCast(coord.y) },
+                .color = .{ screen_fg.r, screen_fg.g, screen_fg.b, 255 },
+                .glyph_pos = .{ render.glyph.atlas_x, render.glyph.atlas_y },
+                .glyph_size = .{ render.glyph.width, render.glyph.height },
+                .bearings = .{
+                    @intCast(render.glyph.offset_x),
+                    @intCast(render.glyph.offset_y),
+                },
+            });
+            try self.addUnderline(@intCast(coord.x), @intCast(coord.y), .single, screen_fg, 153);
+        }
+
         /// Sync the atlas data to the given texture. This copies the bytes
         /// associated with the atlas to the given texture. If the atlas no
         /// longer fits into the texture, the texture will be resized.
@@ -3690,4 +4142,377 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             try texture.replaceRegion(0, 0, atlas.size, atlas.size, atlas.data);
         }
     };
+}
+
+/// Attempt to deliver a dirty scrollbar value. A rejected delivery remains
+/// dirty so the renderer retries it on the next draw.
+inline fn emitScrollbar(
+    event_sink: renderer.EventSink,
+    scrollbar: terminal.Scrollbar,
+    dirty: *bool,
+) void {
+    if (!dirty.*) return;
+    if (event_sink.scrollbar(scrollbar)) dirty.* = false;
+}
+
+test "visible render grid preserves asynchronous cell geometry" {
+    const testing = std.testing;
+
+    var state: terminal.RenderState = .empty;
+    state.rows = 24;
+    state.cols = 80;
+
+    try testing.expectEqualDeep(
+        renderer.GridSize{ .columns = 80, .rows = 24 },
+        visibleRenderGrid(.{ .columns = 80, .rows = 25 }, &state, 25),
+    );
+    try testing.expectEqualDeep(
+        renderer.GridSize{ .columns = 100, .rows = 30 },
+        visibleRenderGrid(.{ .columns = 100, .rows = 30 }, &state, 25),
+    );
+
+    try testing.expectEqualDeep(
+        renderer.GridSize{ .columns = 80, .rows = 24 },
+        visibleRenderGrid(.{ .columns = 80, .rows = 24 }, &state, state.rows),
+    );
+}
+
+test "bottom overscan rows stay in the visible grid" {
+    const testing = std.testing;
+    var state: terminal.RenderState = .empty;
+    state.rows = 24;
+    state.cols = 80;
+
+    // Seven host rows below the grid while scrolled back by whole rows.
+    try testing.expectEqualDeep(
+        renderer.GridSize{ .columns = 80, .rows = 31 },
+        visibleRenderGridBelow(.{ .columns = 80, .rows = 31 }, &state, 31, 7),
+    );
+    // Mid-row: the fractional row past them is still clipped.
+    try testing.expectEqualDeep(
+        renderer.GridSize{ .columns = 80, .rows = 31 },
+        visibleRenderGridBelow(.{ .columns = 80, .rows = 32 }, &state, 32, 7),
+    );
+}
+
+test "remux: top overscan rows stay in the visible grid" {
+    const testing = std.testing;
+    var state: terminal.RenderState = .empty;
+    state.rows = 24;
+    state.cols = 80;
+
+    // Three host rows above the grid, none below.
+    try testing.expectEqualDeep(
+        renderer.GridSize{ .columns = 80, .rows = 27 },
+        visibleRenderGridOverscan(.{ .columns = 80, .rows = 27 }, &state, 27, 3, 0),
+    );
+    // Both, scrolled back by whole rows.
+    try testing.expectEqualDeep(
+        renderer.GridSize{ .columns = 80, .rows = 34 },
+        visibleRenderGridOverscan(.{ .columns = 80, .rows = 34 }, &state, 34, 3, 7),
+    );
+    // Mid-row: the fractional row past the bottom rows is still clipped.
+    try testing.expectEqualDeep(
+        renderer.GridSize{ .columns = 80, .rows = 34 },
+        visibleRenderGridOverscan(.{ .columns = 80, .rows = 35 }, &state, 35, 3, 7),
+    );
+}
+
+test "remux: top overscan rows show history when there is any and start the grid below them" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 10, .rows = 3 });
+    defer t.deinit(alloc);
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    state.overscan_request = .{ .above = 2 };
+
+    // A fresh screen has no history: both top rows are blank and the grid
+    // starts at cell row 2.
+    try state.update(alloc, &t);
+    try testing.expectEqual(@as(usize, 2), firstTopOverscanRow(&state, 2));
+    try testing.expectEqual(@as(usize, 2), state.viewportStart());
+
+    // One history row: it fills the lower top row.
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("a\r\nb\r\nc\r\nd");
+    try state.update(alloc, &t);
+    try testing.expectEqual(@as(usize, 1), firstTopOverscanRow(&state, 2));
+    const cells = state.row_data.items(.cells)[1];
+    try testing.expectEqual(@as(u21, 'a'), cells.get(0).raw.codepoint());
+    // Cell row 2 is still grid row 0.
+    try testing.expectEqual(@as(u21, 'b'), state.row_data.items(.cells)[2].get(0).raw.codepoint());
+
+    // Enough history fills both.
+    stream.nextSlice("\r\ne");
+    try state.update(alloc, &t);
+    try testing.expectEqual(@as(usize, 0), firstTopOverscanRow(&state, 2));
+}
+
+test "overscan below covers host rows only while scrolled back" {
+    const testing = std.testing;
+    try testing.expectEqual(0, overscanBelowHost(0, 0, true, 7));
+    try testing.expectEqual(7, overscanBelowHost(0, 0, false, 7));
+    try testing.expectEqual(8, overscanBelowHost(0, 0.5, false, 7));
+    try testing.expectEqual(1, overscanBelowHost(0, 0.5, false, 0));
+    try testing.expectEqual(0, overscanBelowHost(1, 0, true, 0));
+}
+
+test "screen-size uniform inputs track asynchronous grid catch-up" {
+    const testing = std.testing;
+
+    const size: renderer.Size = .{
+        .screen = .{ .width = 800, .height = 720 },
+        .cell = .{ .width = 10, .height = 20 },
+        .padding = .{},
+    };
+    var state: terminal.RenderState = .empty;
+    state.rows = 22;
+    state.cols = 80;
+
+    const before = screenSizeUniformInputs(
+        size,
+        .{ .columns = 80, .rows = 22 },
+        &state,
+        22,
+    );
+    const before_padding = before.screen.blankPadding(
+        before.padding,
+        before.visible_grid,
+        before.cell,
+    );
+    try testing.expectEqual(@as(u32, 280), before_padding.bottom);
+
+    state.rows = 36;
+    const after = screenSizeUniformInputs(
+        size,
+        .{ .columns = 80, .rows = 36 },
+        &state,
+        36,
+    );
+    const after_padding = after.screen.blankPadding(
+        after.padding,
+        after.visible_grid,
+        after.cell,
+    );
+    try testing.expect(!std.meta.eql(before, after));
+    try testing.expectEqual(@as(u32, 0), after_padding.bottom);
+
+    try testing.expect(std.meta.eql(
+        after,
+        screenSizeUniformInputs(
+            size,
+            .{ .columns = 80, .rows = 36 },
+            &state,
+            36,
+        ),
+    ));
+    try testing.expect(std.meta.eql(
+        after,
+        screenSizeUniformInputs(
+            size,
+            .{ .columns = 80, .rows = 37 },
+            &state,
+            37,
+        ),
+    ));
+}
+
+test "cursor in the overscan row below the viewport matches RenderState's" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // A plain prompt, then a cursor on the tail of a wide character, so the
+    // copied wide_tail logic is compared with RenderState's own.
+    for ([_][]const u8{ "$ ", "$ \u{4e2d}\x1b[D" }) |prompt| {
+        var t = try Terminal.init(testing.io, alloc, .{
+            .cols = 10,
+            .rows = 5,
+            .max_scrollback_bytes = 1_000_000,
+        });
+        defer t.deinit(alloc);
+        var stream = t.vtStream();
+        defer stream.deinit();
+        for (0..20) |_| stream.nextSlice("line\r\n");
+        stream.nextSlice(prompt);
+
+        var state: terminal.RenderState = .empty;
+        defer state.deinit(alloc);
+        state.overscan_request = .{ .below = 1 };
+
+        // At the bottom, RenderState reports the cursor in the viewport.
+        try state.update(alloc, &t);
+        const expected = state.cursor.viewport.?;
+        try testing.expect(cursorInRowBelow(&state, t.screens.active) == null);
+
+        // One row up, the cursor's row is the overscan row below the
+        // viewport, where RenderState reports no cursor.
+        t.scrollViewport(.{ .delta = -1 });
+        try state.update(alloc, &t);
+        try testing.expectEqual(1, state.overscan.below);
+        try testing.expect(state.cursor.viewport == null);
+        const below = cursorInRowBelow(&state, t.screens.active).?;
+        try testing.expectEqual(state.rows, below.y);
+        try testing.expectEqual(expected.x, below.x);
+        try testing.expectEqual(expected.wide_tail, below.wide_tail);
+
+        // Two rows up, the cursor is past the overscan row.
+        t.scrollViewport(.{ .delta = -1 });
+        try state.update(alloc, &t);
+        try testing.expect(cursorInRowBelow(&state, t.screens.active) == null);
+    }
+}
+
+test "held overscan row survives whole-row offsets without reallocating" {
+    const testing = std.testing;
+    var tracking = testing.FailingAllocator.init(testing.allocator, .{});
+    const alloc = tracking.allocator();
+
+    var t = try Terminal.init(testing.io, testing.allocator, .{
+        .cols = 10,
+        .rows = 5,
+        .max_scrollback_bytes = 1_000_000,
+    });
+    defer t.deinit(testing.allocator);
+    var stream = t.vtStream();
+    defer stream.deinit();
+    for (0..20) |_| stream.nextSlice("line\r\n");
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    t.scrollViewport(.{ .delta = -3 });
+
+    // Scrolled by part of a row, the row below is captured.
+    state.overscan_request.below = overscanBelow(0, 0.5, false);
+    try state.update(alloc, &t);
+    try testing.expectEqual(1, state.overscan.below);
+
+    // Crossing whole rows mid-scroll keeps it, without allocating or freeing.
+    const allocations = tracking.allocations;
+    const deallocations = tracking.deallocations;
+    for ([_]f64{ 0, 0.25, 0, 0.75 }) |offset| {
+        state.overscan_request.below = overscanBelow(
+            state.overscan_request.below,
+            offset,
+            false,
+        );
+        try state.update(alloc, &t);
+        try testing.expectEqual(1, state.overscan.below);
+    }
+    try testing.expectEqual(allocations, tracking.allocations);
+    try testing.expectEqual(deallocations, tracking.deallocations);
+
+    // Back at the bottom it's dropped, so only the viewport is captured.
+    t.scrollViewport(.bottom);
+    state.overscan_request.below = overscanBelow(
+        state.overscan_request.below,
+        0,
+        true,
+    );
+    try state.update(alloc, &t);
+    try testing.expectEqual(0, state.overscan.below);
+    try testing.expectEqual(@as(usize, state.rows), state.row_data.len);
+
+    // A renderer that never scrolls by part of a row requests none.
+    try testing.expectEqual(0, overscanBelow(0, 0, false));
+}
+
+test "scrollbar delivery remains dirty until accepted" {
+    const testing = std.testing;
+
+    const Context = struct {
+        accepted: bool = false,
+        calls: usize = 0,
+
+        fn scrollbar(ptr: *anyopaque, _: terminal.Scrollbar) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            return self.accepted;
+        }
+
+        fn rendererHealth(_: *anyopaque, _: renderer.Health) void {}
+        fn redraw(_: *anyopaque) void {}
+    };
+
+    const vtable: renderer.EventSink.VTable = .{
+        .scrollbar = Context.scrollbar,
+        .renderer_health = Context.rendererHealth,
+        .redraw = Context.redraw,
+    };
+    var context: Context = .{};
+    const sink: renderer.EventSink = .{ .callbacks = .{
+        .ptr = &context,
+        .vtable = &vtable,
+    } };
+    var dirty = true;
+
+    emitScrollbar(sink, .zero, &dirty);
+    try testing.expect(dirty);
+    try testing.expectEqual(@as(usize, 1), context.calls);
+
+    context.accepted = true;
+    emitScrollbar(sink, .zero, &dirty);
+    try testing.expect(!dirty);
+    try testing.expectEqual(@as(usize, 2), context.calls);
+
+    emitScrollbar(sink, .zero, &dirty);
+    try testing.expectEqual(@as(usize, 2), context.calls);
+}
+
+test "remux: a link starting in the top overscan rows is coloured whole" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 20, .rows = 2 });
+    defer t.deinit(alloc);
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    state.overscan_request = .{ .above = 2 };
+
+    // An address a program wrapped with an indent, starting in the second
+    // overscan row and ending in the grid.
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("top\r\n  https://example.co\r\n  m/a/very/long/path\r\n  /x?y=2&z=3#frag");
+    try state.update(alloc, &t);
+    try testing.expectEqual(@as(usize, 2), state.overscan.above);
+
+    const found = try restLinks(arena, &state);
+    const rows = [_][]const u8{ "top", "  https://example.co", "  m/a/very/long/path", "  /x?y=2&z=3#frag" };
+    for (rows, 0..) |text, y| for (text, 0..) |c, x| {
+        const linked = found.cells.contains(.{ .x = @intCast(x), .y = @intCast(y) });
+        try testing.expectEqual(y > 0 and c != ' ', linked);
+    };
+    try testing.expectEqual(@as(usize, 1), found.wraps.len);
+    try testing.expectEqual([2]usize{ 1, 3 }, found.wraps[0]);
+}
+
+test "remux: a link going on from above the rows drawn stays plain" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 20, .rows = 2 });
+    defer t.deinit(alloc);
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    state.overscan_request = .{ .above = 1 };
+
+    // The address starts a row above the one overscan row: what is drawn
+    // of it is a tail that would read as a path.
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("  https://example.co\r\n  m/a/very/long/path\r\n  /x?y=2&z=3#frag\r\nsee src/a.swift");
+    try state.update(alloc, &t);
+    try testing.expectEqual(@as(usize, 1), state.overscan.above);
+
+    const found = try restLinks(arena, &state);
+    try testing.expectEqual(@as(usize, 0), found.wraps.len);
+    // Only the path in the last row, `src/a.swift`, is a link.
+    try testing.expectEqual(@as(usize, 11), found.cells.count());
+    try testing.expect(found.cells.contains(.{ .x = 4, .y = 2 }));
 }

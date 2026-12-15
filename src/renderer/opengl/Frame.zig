@@ -92,7 +92,7 @@ pub fn complete(self: *const Self, sync: bool) void {
         self.renderer.pushFrame(frame);
 
         // Notify the surface that it should redraw
-        _ = self.renderer.surface_mailbox.push(.redraw, .{ .forever = {} });
+        self.renderer.event_sink.redraw();
     }
 
     // Report the health to the renderer.

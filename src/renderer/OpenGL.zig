@@ -198,7 +198,7 @@ fn prepareContext(getProcAddress: anytype) !void {
 /// thread. The EGL context was created at `init` time on the main thread;
 /// here we (re)bind it to this thread and load the thread-local glad
 /// function pointers so all subsequent GL work on this thread is valid.
-pub fn threadEnter(self: *OpenGL, surface: *apprt.Surface) !void {
+pub fn threadEnter(self: *OpenGL, surface: *apprt.RendererSurface) !void {
     _ = surface;
     try self.device.display.makeCurrent(null, null, self.egl_context);
     // Load our function pointers for this thread's threadlocal.

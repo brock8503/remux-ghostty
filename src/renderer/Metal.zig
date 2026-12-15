@@ -137,6 +137,13 @@ pub fn init(
 }
 
 pub fn deinit(self: *Metal) void {
+    // On iOS we added our layer as a sublayer of the view's layer in init,
+    // and the view keeps it after we release our reference. Remove it so a
+    // view that outlives this renderer doesn't keep our last frame.
+    if (comptime builtin.os.tag == .ios) {
+        self.layer.layer.msgSend(void, objc.sel("removeFromSuperlayer"), .{});
+    }
+
     self.queue.release();
 
     // The MTLDevice is app-scoped and destroyed
@@ -236,9 +243,9 @@ pub fn initTarget(self: *const Metal, width: usize, height: usize) !Target {
 /// Present the provided target.
 pub inline fn present(self: *Metal, target: Target, sync: bool) !void {
     if (sync) {
-        self.layer.setSurfaceSync(target.surface);
+        self.layer.setSurfaceSync(target.surface, target.frame_rows);
     } else {
-        try self.layer.setSurface(target.surface);
+        try self.layer.setSurface(target.surface, target.frame_rows);
     }
 }
 

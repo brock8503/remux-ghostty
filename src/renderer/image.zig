@@ -9,6 +9,7 @@ const Renderer = @import("../renderer.zig").Renderer;
 const GraphicsAPI = Renderer.API;
 const Texture = GraphicsAPI.Texture;
 const Overlay = @import("Overlay.zig");
+const UniformsHandle = @TypeOf(@as(GraphicsAPI.RenderPass.Step, undefined).uniforms);
 
 const log = std.log.scoped(.renderer_image);
 
@@ -118,6 +119,7 @@ pub const State = struct {
         api: *GraphicsAPI,
         pipeline: GraphicsAPI.Pipeline,
         pass: *GraphicsAPI.RenderPass,
+        uniforms: UniformsHandle,
         placement_type: DrawPlacements,
     ) void {
         const placements: []const Placement = switch (placement_type) {
@@ -180,6 +182,7 @@ pub const State = struct {
 
             pass.step(.{
                 .pipeline = pipeline,
+                .uniforms = uniforms,
                 .buffers = &.{buf.buffer},
                 .textures = &.{texture},
                 .draw = .{
@@ -334,7 +337,10 @@ pub const State = struct {
                 .image_id = .{ .kitty = image.id },
                 .layer = p.layer,
                 .x = p.x,
-                .y = p.y,
+                // Rows of overscan above the viewport come first in the
+                // renderer's grid (remux's top overscan), so a placement's
+                // grid row is its viewport row plus their count.
+                .y = p.y + @as(@TypeOf(p.y), @intCast(render_state.viewportStart())),
                 .z = p.z,
                 .width = p.width,
                 .height = p.height,
