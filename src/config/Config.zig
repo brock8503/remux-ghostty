@@ -705,6 +705,12 @@ foreground: Color = .{ .r = 0xFF, .g = 0xFF, .b = 0xFF },
 /// Available since: 1.2.0
 @"background-image-repeat": bool = false,
 
+/// Draw the web addresses and file paths a tap opens in VoiceMux (Remux) in
+/// the palette's cyan (color 6), without an underline, while nothing touches
+/// them. Only text in the default colour changes: text a program coloured
+/// keeps its colour. Off by default, as upstream draws no links at rest.
+@"remux-links-at-rest": bool = false,
+
 /// The foreground and background color for selection. If this is not set, then
 /// the selection color is just the inverted window background and foreground
 /// (note: not to be confused with the cell bg/fg).

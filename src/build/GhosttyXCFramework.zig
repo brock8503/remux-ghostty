@@ -24,6 +24,37 @@ pub fn init(
         Config.genericMacOSTarget(b, null, Config.osVersionMin(.macos)),
     ));
 
+    // iOS
+    const ios = try GhosttyLib.initStatic(b, &try iosDeps(
+        b,
+        deps,
+        b.resolveTargetQuery(.{
+            .cpu_arch = .aarch64,
+            .os_tag = .ios,
+            .os_version_min = Config.osVersionMin(.ios),
+            .abi = null,
+        }),
+    ));
+
+    // iOS Simulator
+    const ios_sim = try GhosttyLib.initStatic(b, &try iosDeps(
+        b,
+        deps,
+        b.resolveTargetQuery(.{
+            .cpu_arch = .aarch64,
+            .os_tag = .ios,
+            .os_version_min = Config.osVersionMin(.ios),
+            .abi = .simulator,
+
+            // We force the Apple CPU model because the simulator
+            // doesn't support the generic CPU model as of Zig 0.14 due
+            // to missing "altnzcv" instructions, which is false. This
+            // surely can't be right but we can fix this if/when we get
+            // back to running simulator builds.
+            .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.apple_a17 },
+        }),
+    ));
+
     // Generate a headers directory with only ghostty.h and the module
     // map. We can't use include/ directly because it also contains the
     // libghostty-vt headers under include/ghostty/, which would trigger
@@ -46,6 +77,16 @@ pub fn init(
                     .headers = headers,
                     .dsym = macos_universal.dsym,
                 },
+                .{
+                    .library = ios.output,
+                    .headers = headers,
+                    .dsym = ios.dsym,
+                },
+                .{
+                    .library = ios_sim.output,
+                    .headers = headers,
+                    .dsym = ios_sim.dsym,
+                },
             },
 
             .native => &.{.{
@@ -60,6 +101,26 @@ pub fn init(
         .xcframework = xcframework,
         .target = target,
     };
+}
+
+/// Retarget our dependencies for an iOS slice, built without Sentry. Its iOS
+/// crash handler neither restores the previous handlers nor exits after
+/// writing its dump, so a crash would leave the app hanging. `retarget`
+/// keeps the host's choice for every slice, so the config is copied here the
+/// way `SharedDeps.changeEntrypoint` copies it.
+fn iosDeps(
+    b: *std.Build,
+    deps: *const SharedDeps,
+    target: std.Build.ResolvedTarget,
+) !SharedDeps {
+    var result = try deps.retarget(b, target);
+    const config = try b.allocator.create(Config);
+    config.* = result.config.*;
+    config.sentry = false;
+    result.config = config;
+    result.options = b.addOptions();
+    try config.addOptions(result.options);
+    return result;
 }
 
 pub fn install(self: *const GhosttyXCFramework) void {
