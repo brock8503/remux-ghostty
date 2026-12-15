@@ -157,7 +157,7 @@ pub const Unwrapper = struct {
 };
 
 const Collect = struct {
-    out: std.ArrayListUnmanaged(u8) = .empty,
+    out: std.ArrayList(u8) = .empty,
     fn emit(self: *Collect, bytes: []const u8) void {
         self.out.appendSlice(testing.allocator, bytes) catch @panic("OOM");
     }

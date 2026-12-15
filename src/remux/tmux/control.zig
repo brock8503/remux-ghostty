@@ -4,6 +4,7 @@
 //! documentation.
 
 const std = @import("std");
+const arrayRepeat = @import("../array_repeat.zig").arrayRepeat;
 const Allocator = std.mem.Allocator;
 const assert = @import("../../quirks.zig").inlineAssert;
 const oni = @import("oniguruma");
@@ -1116,10 +1117,10 @@ pub const Notification = union(enum) {
             try writer.writeAll(@tagName(@as(TagType, self)));
             try writer.writeAll(" = ");
 
-            inline for (info.fields) |u_field| {
-                if (self == @field(TagType, u_field.name)) {
-                    const value = @field(self, u_field.name);
-                    switch (u_field.type) {
+            inline for (info.field_names, info.field_types) |u_name, UType| {
+                if (self == @field(TagType, u_name)) {
+                    const value = @field(self, u_name);
+                    switch (UType) {
                         []const u8 => try writer.print("\"{s}\"", .{std.mem.trim(u8, value, " \t\r\n")}),
                         else => try writer.print("{any}", .{value}),
                     }
@@ -1241,7 +1242,7 @@ test "tmux subscription exceeding max_bytes drops its value's further lines" {
 
     var c: Parser = .{ .buffer = .init(alloc), .max_bytes = 32 };
     defer c.deinit();
-    for ("%subscription-changed name $1 @1 1 %1 : " ++ "v" ** 100 ++ "\nmore of the value\n") |byte| {
+    for ("%subscription-changed name $1 @1 1 %1 : " ++ &arrayRepeat("v", 100) ++ "\nmore of the value\n") |byte| {
         try testing.expect(try c.put(byte) == null);
     }
     try testing.expect(!c.isBroken());
@@ -1256,7 +1257,7 @@ test "tmux output exceeding max_bytes is reported for its pane" {
 
     var c: Parser = .{ .buffer = .init(alloc), .max_bytes = 64 };
     defer c.deinit();
-    const data = "x" ** 1000;
+    const data = &arrayRepeat("x", 1000);
     for ("%output %42 " ++ data) |byte| try testing.expect(try c.put(byte) == null);
     const n = (try c.put('\n')).?;
     try testing.expect(n == .output_overflow);
@@ -1276,12 +1277,12 @@ test "tmux extended output exceeding max_bytes is reported for its pane" {
 
     var c: Parser = .{ .buffer = .init(alloc), .max_bytes = 64 };
     defer c.deinit();
-    for ("%extended-output %7 12 : " ++ "y" ** 500 ++ "\r") |byte| {
+    for ("%extended-output %7 12 : " ++ &arrayRepeat("y", 500) ++ "\r") |byte| {
         try testing.expect(try c.put(byte) == null);
     }
     const n = (try c.put('\n')).?;
     try testing.expectEqual(@as(usize, 7), n.output_overflow.pane_id);
-    try testing.expectEqual(("%extended-output %7 12 : " ++ "y" ** 500 ++ "\r").len, n.output_overflow.bytes);
+    try testing.expectEqual(("%extended-output %7 12 : " ++ &arrayRepeat("y", 500) ++ "\r").len, n.output_overflow.bytes);
 }
 
 test "tmux output header cut by max_bytes still names its pane" {
@@ -1298,7 +1299,7 @@ test "tmux output header cut by max_bytes still names its pane" {
     // A line whose header outgrows the head names no pane.
     var d: Parser = .{ .buffer = .init(alloc), .max_bytes = 4 };
     defer d.deinit();
-    for ("%output %" ++ "9" ** 60 ++ " data") |byte| try testing.expect(try d.put(byte) == null);
+    for ("%output %" ++ &arrayRepeat("9", 60) ++ " data") |byte| try testing.expect(try d.put(byte) == null);
     try testing.expect(try d.put('\n') == null);
     try testing.expect(!d.isBroken());
 }

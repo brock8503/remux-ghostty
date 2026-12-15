@@ -14,6 +14,7 @@
 //! screen, captured in the same command line.
 
 const std = @import("std");
+const arrayRepeat = @import("../array_repeat.zig").arrayRepeat;
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const Terminal = @import("../../terminal/Terminal.zig");
@@ -606,7 +607,7 @@ test "apply: footer below the cursor matches tmux across shrink and grow" {
 }
 
 test "apply: pending wrap cursor and saved cursor survive a shrink" {
-    var t = try testTerminal(10, "\x1b[9;6H\x1b7\x1b[1;1H" ++ "X" ** 20);
+    var t = try testTerminal(10, "\x1b[9;6H\x1b7\x1b[1;1H" ++ &arrayRepeat("X", 20));
     defer t.deinit(testing.allocator);
     try testing.expect(cursorMatches(&t, 20, 0));
 

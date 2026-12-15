@@ -13353,18 +13353,18 @@ test "oversized image is refused and older images are evicted" {
     images.setLimit(testing.io, testing.allocator, &s, 192);
 
     const alloc = testing.allocator;
-    try images.addImage(testing.io, alloc, &s, .{ .id = 1, .data = .{ .complete = try alloc.dupe(u8, "*" ** 64) } });
-    try images.addImage(testing.io, alloc, &s, .{ .id = 2, .data = .{ .complete = try alloc.dupe(u8, "*" ** 64) } });
+    try images.addImage(testing.io, alloc, &s, .{ .id = 1, .data = .{ .complete = try alloc.dupe(u8, &@as([64]u8, @splat('*'))) } });
+    try images.addImage(testing.io, alloc, &s, .{ .id = 2, .data = .{ .complete = try alloc.dupe(u8, &@as([64]u8, @splat('*'))) } });
 
     // Fits the limit but not the free space: an older image is evicted.
-    try images.addImage(testing.io, alloc, &s, .{ .id = 3, .data = .{ .complete = try alloc.dupe(u8, "*" ** 128) } });
+    try images.addImage(testing.io, alloc, &s, .{ .id = 3, .data = .{ .complete = try alloc.dupe(u8, &@as([128]u8, @splat('*'))) } });
     try testing.expect(images.images.contains(3));
     try testing.expect(images.total_bytes <= 192);
     try testing.expect(images.images.count() < 3);
     const before = images.images.count();
 
     // Over the limit outright: refused, and nothing else is disturbed.
-    const big = try alloc.dupe(u8, "*" ** 300);
+    const big = try alloc.dupe(u8, &@as([300]u8, @splat('*')));
     try testing.expectError(error.OutOfMemory, images.addImage(testing.io, alloc, &s, .{
         .id = 4,
         .data = .{ .complete = big },

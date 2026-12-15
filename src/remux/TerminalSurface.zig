@@ -2,6 +2,7 @@
 pub const TerminalSurface = @This();
 
 const std = @import("std");
+const arrayRepeat = @import("array_repeat.zig").arrayRepeat;
 const global = @import("../global.zig");
 const builtin = @import("builtin");
 const apprt = @import("../apprt.zig");
@@ -15,6 +16,7 @@ const terminal_link = @import("link.zig");
 const sizepkg = @import("../renderer/size.zig");
 const SurfaceMouse = @import("../surface_mouse.zig");
 const terminal = @import("../terminal/main.zig");
+const kitty_placeholders = @import("kitty_placeholders.zig");
 const terminal_config = @import("terminal_config.zig");
 const unicode = @import("../unicode/main.zig");
 
@@ -126,7 +128,7 @@ const Interaction = struct {
     mods: input.Mods = .{},
     gesture: terminal.SelectionGesture = .init,
     local_left_pressed: bool = false,
-    reported_pressed: std.StaticBitSet(input.MouseButton.max + 1) = .initEmpty(),
+    reported_pressed: std.bit_set.Static(input.MouseButton.max + 1) = .empty,
     last_reported_cell: ?terminal.point.Coordinate = null,
     pressure_stage: input.MousePressureStage = .none,
     pending_scroll_x: f64 = 0,
@@ -563,7 +565,7 @@ pub fn selectLink(
         var target: ?[:0]const u8 = null;
         if (terminal_link.selectHyperlink(pin)) |hyperlink| {
             selection = hyperlink.selection;
-            target = self.alloc.dupeZ(u8, hyperlink.uri) catch |err| {
+            target = self.alloc.dupeSentinel(u8, hyperlink.uri, 0) catch |err| {
                 out.* = self.selectionSnapshotLocked();
                 return err;
             };
@@ -716,7 +718,7 @@ pub fn missingImages(self: *TerminalSurface, out: []MissingImage) usize {
     top_left.x = 0;
 
     var count: usize = 0;
-    var it = terminal.kitty.graphics.unicode.placementIterator(top_left, bottom_right);
+    var it = kitty_placeholders.placementIterator(top_left, bottom_right);
     runs: while (it.next()) |vp| {
         if (storage.imageById(vp.image_id) != null) continue;
         const point = pages.pointFromPin(.viewport, vp.pin) orelse continue;
@@ -758,7 +760,7 @@ fn placeholderImageAt(
     const storage = &t.screens.active.kitty_images;
     var row_start = pin;
     row_start.x = 0;
-    var it = kitty_unicode.placementIterator(row_start, row_start);
+    var it = kitty_placeholders.placementIterator(row_start, row_start);
     while (it.next()) |vp| {
         if (pin.x < vp.pin.x or pin.x >= vp.pin.x + vp.width) continue;
         _ = storage.placeholderTarget(vp.image_id, vp.placement_id) orelse
@@ -1057,7 +1059,7 @@ pub fn mouseButton(
     }
     var changed = false;
     var snapshot: ?PointerSnapshot = null;
-    var reported_pressed = std.StaticBitSet(input.MouseButton.max + 1).initEmpty();
+    var reported_pressed = std.bit_set.Static(input.MouseButton.max + 1).empty;
 
     self.shared.mutex.lockUncancelable(global.io());
     const term = &self.shared.terminal;
@@ -1068,7 +1070,7 @@ pub fn mouseButton(
             return self.finishInteractionLocked(changed, .not_accepted);
         };
         reported_pressed = self.interaction.reported_pressed;
-        const index: usize = @intCast(@intFromEnum(button));
+        const index: usize = @intCast(@backingInt(button));
         switch (state) {
             .press => reported_pressed.set(index),
             .release => reported_pressed.unset(index),
@@ -1451,7 +1453,7 @@ fn cancelLocalGestureLocked(self: *TerminalSurface) void {
 }
 
 fn clearRemoteStateLocked(self: *TerminalSurface) void {
-    self.interaction.reported_pressed = .initEmpty();
+    self.interaction.reported_pressed = .empty;
     self.interaction.last_reported_cell = null;
 }
 
@@ -1460,7 +1462,7 @@ fn firstReportedButtonLocked(
 ) ?input.MouseButton {
     const index = self.interaction.reported_pressed.findFirstSet() orelse
         return null;
-    return @enumFromInt(index);
+    return @fromBackingInt(@as(c_int, @intCast(index)));
 }
 
 const MouseAdmission = struct {
@@ -2534,7 +2536,7 @@ test "terminal surface key admission contract" {
         try testing.expect(translated.alt);
     }
 
-    const long = "x" ** 128;
+    const long = &arrayRepeat("x", 128);
     try testing.expectEqual(InputResult.sent, surface.key(.{ .utf8 = long }));
     try testing.expectEqualStrings(long, sink.data[0..sink.len]);
     try testing.expectEqual(@as(usize, 1), tracking.allocations);
@@ -3769,10 +3771,10 @@ test "terminal surface remote mouse admission and rejection state" {
         surface.mouseButton(.press, .eleven, .{}),
     );
     try testing.expect(!surface.interaction.reported_pressed.isSet(
-        @intFromEnum(input.MouseButton.ten),
+        @backingInt(input.MouseButton.ten),
     ));
     try testing.expect(!surface.interaction.reported_pressed.isSet(
-        @intFromEnum(input.MouseButton.eleven),
+        @backingInt(input.MouseButton.eleven),
     ));
     try testing.expectEqual(@as(usize, 1), sink.calls);
 
@@ -3793,7 +3795,7 @@ test "terminal surface remote mouse admission and rejection state" {
         surface.mouseButton(.press, .left, .{}),
     );
     try testing.expect(!surface.interaction.reported_pressed.isSet(
-        @intFromEnum(input.MouseButton.left),
+        @backingInt(input.MouseButton.left),
     ));
     {
         shared.mutex.lockUncancelable(global.io());
@@ -3809,7 +3811,7 @@ test "terminal surface remote mouse admission and rejection state" {
     try testing.expect(surface.interaction.mods.ctrl);
     try testing.expect(!surface.runtime.state.mouse.mods.ctrl);
     try testing.expect(surface.interaction.reported_pressed.isSet(
-        @intFromEnum(input.MouseButton.left),
+        @backingInt(input.MouseButton.left),
     ));
     {
         shared.mutex.lockUncancelable(global.io());
@@ -3821,7 +3823,7 @@ test "terminal surface remote mouse admission and rejection state" {
     try testing.expectEqual(InputResult.sent, surface.scroll(0, 1, .{}));
     try testing.expectEqual(@as(usize, 1), sink.calls);
     try testing.expectEqualStrings(
-        "\x1b[<80;2;1M" ** 3,
+        &arrayRepeat("\x1b[<80;2;1M", 3),
         sink.data[0..sink.len],
     );
     try testing.expect(sink.lock_was_free);
@@ -3830,7 +3832,7 @@ test "terminal surface remote mouse admission and rejection state" {
         surface.mouseButton(.release, .left, .{ .ctrl = true }),
     );
     try testing.expect(!surface.interaction.reported_pressed.isSet(
-        @intFromEnum(input.MouseButton.left),
+        @backingInt(input.MouseButton.left),
     ));
     try testing.expectEqual(@as(usize, 0), tracking.allocations);
 }
@@ -3933,7 +3935,7 @@ test "terminal surface scroll routing concatenation and remainders" {
     sink.calls = 0;
     try testing.expectEqual(InputResult.sent, surface.scroll(0, 2, .{}));
     try testing.expectEqual(@as(usize, 1), sink.calls);
-    try testing.expectEqualStrings("\x1b[A" ** 6, sink.data[0..sink.len]);
+    try testing.expectEqualStrings(&arrayRepeat("\x1b[A", 6), sink.data[0..sink.len]);
     shared.mutex.lockUncancelable(global.io());
     try testing.expect(shared.terminal.screens.active.selection == null);
     shared.mutex.unlock(global.io());
@@ -4297,7 +4299,7 @@ test "image_at returns the image under a point" {
     defer shared.release();
     var surface = testSurface(testing.allocator, shared, null);
 
-    const red = [_]u8{ 255, 0, 0, 255 } ** 4;
+    const red = arrayRepeat([_]u8{ 255, 0, 0, 255 }, 4);
     // Columns 2..3, rows 1..2.
     try testPlaceImage(shared, 7, .rgba, 2, 2, &red, 2, 1, 2, 2, 0);
 
@@ -4314,7 +4316,7 @@ test "image_at returns the image under a unicode placeholder" {
     defer shared.release();
     var surface = testSurface(testing.allocator, shared, null);
 
-    const red = [_]u8{ 255, 0, 0, 255 } ** 4;
+    const red = arrayRepeat([_]u8{ 255, 0, 0, 255 }, 4);
     try testAddVirtualImage(shared, 9, &red);
     // Two placeholder cells at columns 2..3 of row 0, image id 9 in the
     // foreground colour, as chafa writes them inside tmux.
@@ -4335,7 +4337,7 @@ test "image_at returns the image under placeholders with explicit diacritics" {
     defer shared.release();
     var surface = testSurface(testing.allocator, shared, null);
 
-    const red = [_]u8{ 255, 0, 0, 255 } ** 4;
+    const red = arrayRepeat([_]u8{ 255, 0, 0, 255 }, 4);
     try testAddVirtualImage(shared, 9, &red);
     // Row 0 / column 0 and row 0 / column 1 of image 9, given by the
     // row and column diacritics (U+0305 is 0, U+030D is 1).
@@ -4362,7 +4364,7 @@ test "missing_images finds placeholders whose image never arrived" {
 
     // Image 9 is stored, image 12 isn't: its upload was lost. Image 12's
     // placeholders take columns 4..6 of rows 1 and 2.
-    const red = [_]u8{ 255, 0, 0, 255 } ** 4;
+    const red = arrayRepeat([_]u8{ 255, 0, 0, 255 }, 4);
     try testAddVirtualImage(shared, 9, &red);
     testFeed(shared, "\x1b[1;1H\x1b[38;5;9m\u{10EEEE}\u{10EEEE}\x1b[39m");
     testFeed(shared, "\x1b[2;5H\x1b[38;5;12m\u{10EEEE}\u{10EEEE}\u{10EEEE}\x1b[39m");
@@ -4388,7 +4390,7 @@ test "missing_images is empty when every placeholder's image is stored" {
     defer shared.release();
     var surface = testSurface(testing.allocator, shared, null);
 
-    const red = [_]u8{ 255, 0, 0, 255 } ** 4;
+    const red = arrayRepeat([_]u8{ 255, 0, 0, 255 }, 4);
     try testAddVirtualImage(shared, 9, &red);
     testFeed(shared, "\x1b[1;3H\x1b[38;5;9m\u{10EEEE}\u{10EEEE}\x1b[39mplain");
 

@@ -1,6 +1,7 @@
 //! Transport-independent composition of the tmux Channel and Viewer.
 
 const std = @import("std");
+const arrayRepeat = @import("../array_repeat.zig").arrayRepeat;
 const Allocator = std.mem.Allocator;
 const SharedTerminal = @import("../Shared.zig");
 const channel_pkg = @import("channel.zig");
@@ -1159,7 +1160,7 @@ test "control client window close lists windows and unlinked close writes nothin
     try client.consumeOutbound(client.outboundBytes().len);
 
     try client.feed(
-        "%unlinked-window-close @0\n" ** 4,
+        &arrayRepeat("%unlinked-window-close @0\n", 4),
         &actions,
     );
     try testing.expectEqualStrings("", client.outboundBytes());
@@ -1458,7 +1459,7 @@ test "control client hydrates a pane tmux only skipped after other panes closed 
         "%begin 1792879761 302 1\n" ++ state_0 ++ "\n" ++ state_3 ++ "\n%end 1792879761 302 1\n" ++
             "%begin 1792879761 303 1\n\n%end 1792879761 303 1\n" ++
             "%begin 1792879761 304 1\n\n%end 1792879761 304 1\n" ++
-            "%begin 1792879761 305 1\n" ++ "\n" ** 30 ++ "%end 1792879761 305 1\n" ++
+            "%begin 1792879761 305 1\n" ++ &arrayRepeat("\n", 30) ++ "%end 1792879761 305 1\n" ++
             "%begin 1792879761 306 1\n\n%end 1792879761 306 1\n",
         &actions,
     );
@@ -2036,8 +2037,8 @@ test "control client recaptures fewer history rows after their reply is too larg
     defer testing.allocator.free(history);
     try testing.expectEqualStrings("▀▀▀▀▀▀\n▀▀▀▀▀▀\n▀▀▀▀▀▀", history);
     const fg = screen.pages.getCell(.{ .history = .{ .x = 0, .y = 0 } }).?.style().fg_color;
-    try testing.expect(fg == .rgb);
-    try testing.expectEqual(120, fg.rgb.r);
+    try testing.expect(fg.tag == .rgb);
+    try testing.expectEqual(120, fg.value().rgb.r);
 }
 
 test "control client recaptures plain screens after their styled reply is too large" {
@@ -2144,7 +2145,7 @@ test "control client reads past the rest of a pending escape sequence too large 
         "%begin 1792879997 279 1\n%0;6;2;0;0;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;1;;zsh;/private/tmp\n%end 1792879997 279 1\n" ++
             "%begin 1792879997 280 1\n\n%end 1792879997 280 1\n" ++
             "%begin 1792879997 281 1\n\n\n%end 1792879997 281 1\n" ++
-            "%begin 1792879997 282 1\n\\033]2;" ++ "a" ** 300 ++ "\n%end 1792879997 282 1\n",
+            "%begin 1792879997 282 1\n\\033]2;" ++ &arrayRepeat("a", 300) ++ "\n%end 1792879997 282 1\n",
         &actions,
     );
     for (actions.records.items) |action| try testing.expect(action != .exit);
@@ -2153,7 +2154,7 @@ test "control client reads past the rest of a pending escape sequence too large 
     // Until the program ends the sequence, a capture of the pane gets the
     // same unfinished sequence again.
     try testing.expectEqualStrings("", client.outboundBytes());
-    try client.feed("%output %0 " ++ "a" ** 200 ++ "\n", &actions);
+    try client.feed("%output %0 " ++ &arrayRepeat("a", 200) ++ "\n", &actions);
     try testing.expectEqualStrings("", client.outboundBytes());
     try client.feed("%output %0 \\007after\\015\\015\\012\n", &actions);
     try testing.expectEqualStrings("", client.outboundBytes());
@@ -2245,7 +2246,7 @@ test "control client skips the rest of a dropped pending CSI" {
 
     // The parameters overflow tmux's buffer, so it ignores the CSI at its
     // final byte. Read as a new CSI, its rest would clear the screen.
-    try openDroppedPendingTestClient(&client, &actions, "\\033[" ++ "1;" ** 150);
+    try openDroppedPendingTestClient(&client, &actions, "\\033[" ++ &arrayRepeat("1;", 150));
     try expectDroppedPendingRestSkipped(&client, &actions, "%output %0 2JAFTER\\015\\015\\012\n");
 }
 
@@ -2259,7 +2260,7 @@ test "control client skips the rest of a dropped pending OSC that would set a co
     defer actions.deinit();
 
     // tmux reads the rest as more of the title.
-    try openDroppedPendingTestClient(&client, &actions, "\\033]2;" ++ "a" ** 300);
+    try openDroppedPendingTestClient(&client, &actions, "\\033]2;" ++ &arrayRepeat("a", 300));
     try expectDroppedPendingRestSkipped(
         &client,
         &actions,
@@ -2276,7 +2277,7 @@ test "control client skips the rest of a dropped pending OSC that would set a ti
     var actions: TestActions = .{};
     defer actions.deinit();
 
-    try openDroppedPendingTestClient(&client, &actions, "\\033]2;" ++ "a" ** 300);
+    try openDroppedPendingTestClient(&client, &actions, "\\033]2;" ++ &arrayRepeat("a", 300));
     try expectDroppedPendingRestSkipped(
         &client,
         &actions,
@@ -2296,7 +2297,7 @@ test "control client skips the rest of a dropped pending DCS through its ST" {
     // A passthrough DCS, which tmux ignores by default. Its data holds an
     // OSC title with a doubled ESC and an ESC [ 2 J; tmux reads both as data
     // until ESC \.
-    try openDroppedPendingTestClient(&client, &actions, "\\033Ptmux;" ++ "a" ** 300);
+    try openDroppedPendingTestClient(&client, &actions, "\\033Ptmux;" ++ &arrayRepeat("a", 300));
     try expectDroppedPendingRestSkipped(
         &client,
         &actions,
@@ -2314,7 +2315,7 @@ test "control client skips the rest of a dropped pending APC that would draw an 
     defer actions.deinit();
 
     // Read as a new APC, the rest would be a kitty graphics command.
-    try openDroppedPendingTestClient(&client, &actions, "\\033_" ++ "a" ** 300);
+    try openDroppedPendingTestClient(&client, &actions, "\\033_" ++ &arrayRepeat("a", 300));
     try expectDroppedPendingRestSkipped(
         &client,
         &actions,
@@ -2332,7 +2333,7 @@ test "control client skips the rest of a dropped pending screen title through ES
     defer actions.deinit();
 
     // tmux reads the CR and LF in the title as nothing.
-    try openDroppedPendingTestClient(&client, &actions, "\\033k" ++ "a" ** 300);
+    try openDroppedPendingTestClient(&client, &actions, "\\033k" ++ &arrayRepeat("a", 300));
     try expectDroppedPendingRestSkipped(
         &client,
         &actions,
@@ -2659,20 +2660,20 @@ test "control client paste counts two replies for each pane's paste from tmux 3.
     try expectPasteReplies(
         "3.2a",
         true,
-        test_ok ** 2 ++ (test_ok ++ test_ok) ** 3 ++ test_ok,
+        &arrayRepeat(test_ok, 2) ++ &arrayRepeat((test_ok ++ test_ok), 3) ++ test_ok,
     );
 
     // A tmux built from git names the release it is heading for.
     try expectPasteReplies(
         "next-3.7",
         true,
-        test_ok ** 2 ++ (test_ok ++ test_ok) ** 3 ++ test_ok,
+        &arrayRepeat(test_ok, 2) ++ &arrayRepeat((test_ok ++ test_ok), 3) ++ test_ok,
     );
     // tmux refuses the paste into pane 1 itself: the paste fails.
     try expectPasteReplies(
         "3.5a",
         false,
-        test_ok ** 2 ++ test_ok ++ test_refused ++ (test_ok ++ test_ok) ** 2 ++ test_ok,
+        &arrayRepeat(test_ok, 2) ++ test_ok ++ test_refused ++ &arrayRepeat((test_ok ++ test_ok), 2) ++ test_ok,
     );
 
     // tmux refuses pane 1's `if-shell` and so runs nothing for it: one
@@ -2680,7 +2681,7 @@ test "control client paste counts two replies for each pane's paste from tmux 3.
     try expectPasteReplies(
         "3.5a",
         false,
-        test_ok ** 2 ++ test_refused ++ (test_ok ++ test_ok) ** 2 ++ test_ok,
+        &arrayRepeat(test_ok, 2) ++ test_refused ++ &arrayRepeat((test_ok ++ test_ok), 2) ++ test_ok,
     );
 
     // The same of the other panes' is nobody's failure: what pane 0's
@@ -2689,7 +2690,7 @@ test "control client paste counts two replies for each pane's paste from tmux 3.
     try expectPasteReplies(
         "3.6a",
         true,
-        test_ok ** 2 ++ (test_ok ++ test_ok) ++
+        &arrayRepeat(test_ok, 2) ++ (test_ok ++ test_ok) ++
             test_ok ++ test_refused ++ test_refused ++ test_refused,
     );
 }
@@ -2700,7 +2701,7 @@ test "control client paste counts one reply for each pane's paste before tmux 3.
     try expectPasteReplies(
         "3.1",
         true,
-        test_ok ** 2 ++ (test_ok ++ test_server_ok) ** 3 ++ test_ok,
+        &arrayRepeat(test_ok, 2) ++ &arrayRepeat((test_ok ++ test_server_ok), 3) ++ test_ok,
     );
 
     // So when tmux refuses the paste into pane 1 itself, nothing tells the
@@ -2708,22 +2709,22 @@ test "control client paste counts one reply for each pane's paste before tmux 3.
     try expectPasteReplies(
         "3.1c",
         true,
-        test_ok ** 2 ++ test_ok ++ test_server_refused ++
-            (test_ok ++ test_server_ok) ** 2 ++ test_ok,
+        &arrayRepeat(test_ok, 2) ++ test_ok ++ test_server_refused ++
+            &arrayRepeat((test_ok ++ test_server_ok), 2) ++ test_ok,
     );
 
     // tmux refuses pane 1's `if-shell`: the paste fails, on one reply.
     try expectPasteReplies(
         "3.1c",
         false,
-        test_ok ** 2 ++ test_refused ++ (test_ok ++ test_server_ok) ** 2 ++ test_ok,
+        &arrayRepeat(test_ok, 2) ++ test_refused ++ &arrayRepeat((test_ok ++ test_server_ok), 2) ++ test_ok,
     );
 
     // And pane 0's: one reply all the same, and nobody's failure.
     try expectPasteReplies(
         "3.1",
         true,
-        test_ok ** 2 ++ test_ok ++ test_server_ok ++ test_refused ++
+        &arrayRepeat(test_ok, 2) ++ test_ok ++ test_server_ok ++ test_refused ++
             test_ok ++ test_server_refused ++ test_ok,
     );
 }
@@ -2738,7 +2739,7 @@ test "control client paste into a pane tmux no longer has fails from tmux 3.2" {
         "3.5a",
         false,
         test_refused ++ test_ok ++ test_ok ++ test_refused ++
-            (test_ok ++ test_ok) ** 2 ++ test_ok,
+            &arrayRepeat((test_ok ++ test_ok), 2) ++ test_ok,
     );
 
     // tmux 3.1 marks that refusal as the server's: the paste completes.
@@ -2746,7 +2747,7 @@ test "control client paste into a pane tmux no longer has fails from tmux 3.2" {
         "3.1",
         true,
         test_refused ++ test_ok ++ test_ok ++ test_server_refused ++
-            (test_ok ++ test_server_ok) ** 2 ++ test_ok,
+            &arrayRepeat((test_ok ++ test_server_ok), 2) ++ test_ok,
     );
 }
 
@@ -2837,7 +2838,7 @@ test "control client paste keeps a large text in one argument" {
     defer actions.deinit();
     try openPaneTestClient(&client, &actions);
 
-    const payload = [_]u8{'x'} ** (64 * 1024);
+    const payload = arrayRepeat([_]u8{'x'}, (64 * 1024));
     _ = try client.pastePane(0, &payload);
     var lines = std.mem.splitScalar(u8, client.outboundBytes(), '\n');
     _ = lines.next().?;
@@ -2862,7 +2863,7 @@ test "control client paste is allocation atomic" {
 
     // Each allocation of a paste fails in turn: building its commands, then
     // queueing them.
-    const bytes = [_]u8{'x'} ** 8192;
+    const bytes = arrayRepeat([_]u8{'x'}, 8192);
     const next_token = client.channel.next_token;
     var failures: usize = 0;
     while (true) : (failures += 1) {
@@ -2952,7 +2953,7 @@ test "control client pane input formatting failure is allocation atomic" {
     defer actions.deinit();
     try openPaneTestClient(&client, &actions);
 
-    const bytes = [_]u8{'x'} ** 128;
+    const bytes = arrayRepeat([_]u8{'x'}, 128);
     const next_token = client.channel.next_token;
     failing.fail_index = failing.alloc_index;
     try testing.expectError(
@@ -3090,7 +3091,7 @@ test "control client callback submission bypasses viewer correlation" {
 
 test "control client command admission rejects without mutation" {
     const testing = std.testing;
-    const sentinel: channel_pkg.CommandToken = @enumFromInt(999);
+    const sentinel: channel_pkg.CommandToken = @fromBackingInt(999);
 
     var client = try ControlClient.init(testing.io, testing.allocator, .{});
     defer client.deinit();

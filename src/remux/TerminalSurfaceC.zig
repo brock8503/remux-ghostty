@@ -212,7 +212,7 @@ fn scrollMods(raw: c_int) ?input.ScrollMods {
     const value: u8 = @intCast(raw);
     if (value & 0xf0 != 0) return null;
     const momentum: u3 = @truncate(value >> 1);
-    if (momentum > @intFromEnum(input_mouse.Momentum.may_begin)) return null;
+    if (momentum > @backingInt(input_mouse.Momentum.may_begin)) return null;
     return @bitCast(value);
 }
 
@@ -1015,17 +1015,17 @@ pub const CAPI = if (apprt.runtime == apprt.embedded) struct {
 fn expectStructLayout(comptime Zig: type, comptime C: type) !void {
     try std.testing.expectEqual(@sizeOf(Zig), @sizeOf(C));
     try std.testing.expectEqual(@alignOf(Zig), @alignOf(C));
-    inline for (std.meta.fields(Zig)) |field| {
+    inline for (comptime std.meta.fieldNames(Zig)) |name| {
         try std.testing.expectEqual(
-            @offsetOf(Zig, field.name),
-            @offsetOf(C, field.name),
+            @offsetOf(Zig, name),
+            @offsetOf(C, name),
         );
     }
 }
 
 test "terminal surface C ABI matches ghostty header" {
     const testing = std.testing;
-    const c = @import("ghostty.h");
+    const c = @import("ghostty-h");
 
     try testing.expect(@hasDecl(c, "ghostty_terminal_surface_input"));
     try testing.expect(@hasDecl(c, "ghostty_terminal_surface_request_frame"));
@@ -1046,63 +1046,63 @@ test "terminal surface C ABI matches ghostty header" {
     try testing.expectEqual(@sizeOf(c_int), @sizeOf(c.ghostty_input_mouse_button_e));
     try testing.expectEqual(@sizeOf(c_int), @sizeOf(c.ghostty_input_scroll_mods_t));
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(Result.ok)),
+        @as(c_int, @backingInt(Result.ok)),
         @as(c_int, c.GHOSTTY_TERMINAL_SURFACE_RESULT_OK),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(Result.renderer_in_use)),
+        @as(c_int, @backingInt(Result.renderer_in_use)),
         @as(c_int, c.GHOSTTY_TERMINAL_SURFACE_RESULT_RENDERER_IN_USE),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(InputResult.sent)),
+        @as(c_int, @backingInt(InputResult.sent)),
         @as(c_int, c.GHOSTTY_TERMINAL_SURFACE_INPUT_SENT),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(InputResult.consumed_no_output)),
+        @as(c_int, @backingInt(InputResult.consumed_no_output)),
         @as(c_int, c.GHOSTTY_TERMINAL_SURFACE_INPUT_CONSUMED_NO_OUTPUT),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(InputResult.not_accepted)),
+        @as(c_int, @backingInt(InputResult.not_accepted)),
         @as(c_int, c.GHOSTTY_TERMINAL_SURFACE_INPUT_NOT_ACCEPTED),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(InputResult.unavailable)),
+        @as(c_int, @backingInt(InputResult.unavailable)),
         @as(c_int, c.GHOSTTY_TERMINAL_SURFACE_INPUT_UNAVAILABLE),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(InputResult.invalid_input)),
+        @as(c_int, @backingInt(InputResult.invalid_input)),
         @as(c_int, c.GHOSTTY_TERMINAL_SURFACE_INPUT_INVALID_INPUT),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(InputResult.out_of_memory)),
+        @as(c_int, @backingInt(InputResult.out_of_memory)),
         @as(c_int, c.GHOSTTY_TERMINAL_SURFACE_INPUT_OUT_OF_MEMORY),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(input.MouseButtonState.release)),
+        @as(c_int, @backingInt(input.MouseButtonState.release)),
         @as(c_int, c.GHOSTTY_MOUSE_RELEASE),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(input.MouseButtonState.press)),
+        @as(c_int, @backingInt(input.MouseButtonState.press)),
         @as(c_int, c.GHOSTTY_MOUSE_PRESS),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(input.MouseButton.left)),
+        @as(c_int, @backingInt(input.MouseButton.left)),
         @as(c_int, c.GHOSTTY_MOUSE_LEFT),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(input.MouseButton.eleven)),
+        @as(c_int, @backingInt(input.MouseButton.eleven)),
         @as(c_int, c.GHOSTTY_MOUSE_ELEVEN),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(input_mouse.Momentum.may_begin)),
+        @as(c_int, @backingInt(input_mouse.Momentum.may_begin)),
         @as(c_int, c.GHOSTTY_MOUSE_MOMENTUM_MAY_BEGIN),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(renderer.Health.healthy)),
+        @as(c_int, @backingInt(renderer.Health.healthy)),
         @as(c_int, c.GHOSTTY_RENDERER_HEALTH_HEALTHY),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(renderer.Health.unhealthy)),
+        @as(c_int, @backingInt(renderer.Health.unhealthy)),
         @as(c_int, c.GHOSTTY_RENDERER_HEALTH_UNHEALTHY),
     );
     try testing.expectEqual(@sizeOf(Platform), @sizeOf(c.ghostty_platform_u));
@@ -1127,23 +1127,23 @@ test "terminal surface C ABI matches ghostty header" {
     try expectStructLayout(Text, c.ghostty_text_s);
     try expectStructLayout(KeyEventC, c.ghostty_input_key_s);
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(ScrollRoute.viewport)),
+        @as(c_int, @backingInt(ScrollRoute.viewport)),
         @as(c_int, c.GHOSTTY_TERMINAL_SURFACE_SCROLL_ROUTE_VIEWPORT),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(ScrollRoute.alternate_screen_cursor)),
+        @as(c_int, @backingInt(ScrollRoute.alternate_screen_cursor)),
         @as(c_int, c.GHOSTTY_TERMINAL_SURFACE_SCROLL_ROUTE_ALTERNATE_SCREEN_CURSOR),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(ScrollRoute.remote_mouse)),
+        @as(c_int, @backingInt(ScrollRoute.remote_mouse)),
         @as(c_int, c.GHOSTTY_TERMINAL_SURFACE_SCROLL_ROUTE_REMOTE_MOUSE),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(SelectionEndpoint.start)),
+        @as(c_int, @backingInt(SelectionEndpoint.start)),
         @as(c_int, c.GHOSTTY_TERMINAL_SURFACE_SELECTION_ENDPOINT_START),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(SelectionEndpoint.end)),
+        @as(c_int, @backingInt(SelectionEndpoint.end)),
         @as(c_int, c.GHOSTTY_TERMINAL_SURFACE_SELECTION_ENDPOINT_END),
     );
 }
@@ -1534,7 +1534,7 @@ test "terminal surface C input validation and key mapping" {
     try testing.expectEqualSlices(u8, bytes, inputSlice(bytes.ptr, bytes.len).?);
 
     const valid: KeyEventC = .{
-        .action = @intFromEnum(input.Action.press),
+        .action = @backingInt(input.Action.press),
         .mods = 0,
         .consumed_mods = 0,
         .keycode = 0,
@@ -1634,7 +1634,7 @@ test "terminal surface C key conversion matches upstream's" {
     const mods: input.Mods = .{ .shift = true, .alt = true };
     const consumed: input.Mods = .{ .shift = true };
     const event = (KeyEventC{
-        .action = @intFromEnum(input.Action.repeat),
+        .action = @backingInt(input.Action.repeat),
         .mods = @as(input.Mods.Backing, @bitCast(mods)),
         .consumed_mods = @as(input.Mods.Backing, @bitCast(consumed)),
         .keycode = key_a.native,
@@ -1653,7 +1653,7 @@ test "terminal surface C key conversion matches upstream's" {
     // Every field differs from the event above, so a copy that returns a
     // constant for any field fails one of the two.
     const fallback = (KeyEventC{
-        .action = @intFromEnum(input.Action.release),
+        .action = @backingInt(input.Action.release),
         .mods = 0,
         .consumed_mods = 0,
         .keycode = std.math.maxInt(u32),

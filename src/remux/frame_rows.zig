@@ -6,6 +6,7 @@
 //! both under its draw lock, so the two describe the same picture. The frame's target carries the result to the
 //! layer, which sets it in the same main-thread step that sets the layer's `contents`.
 const std = @import("std");
+const arrayRepeat = @import("array_repeat.zig").arrayRepeat;
 
 /// One frame's rows in surface pixels from the surface's top edge, padding included; a row scrolled partly off the
 /// top starts above 0. -1 means none: no cursor shown (both cursor values), or nothing drawn. The layout is part of
@@ -186,10 +187,10 @@ const TestRow = struct { items: []const u8 };
 const TestPlacement = struct { y: i32, cell_offset_y: u32, height: u32 };
 
 const test_grid: Grid = .{ .rows = 4, .columns = 2, .cell_height = 20, .top = 2, .surface_height = 100 };
-const blank_bg = [_][4]u8{.{ 0, 0, 0, 0 }} ** 16;
+const blank_bg = arrayRepeat([_][4]u8{.{ 0, 0, 0, 0 }}, 16);
 
 fn testRows(text_rows: []const usize) [10]TestRow {
-    var rows = [_]TestRow{.{ .items = "" }} ** 10;
+    var rows = arrayRepeat([_]TestRow{.{ .items = "" }}, 10);
     for (text_rows) |y| rows[y + 1] = .{ .items = "x" };
     return rows;
 }
@@ -264,7 +265,7 @@ test "frame rows: scrolled by part of a row" {
     var grid = test_grid;
     grid.top = 2 - 5;
     grid.rows = 5;
-    var bg = [_][4]u8{.{ 0, 0, 0, 0 }} ** 10;
+    var bg = arrayRepeat([_][4]u8{.{ 0, 0, 0, 0 }}, 10);
     bg[4 * 2] = .{ 1, 1, 1, 255 };
     const rows = measure(grid, &testRows(&.{0}), &bg, 0, null);
     try testing.expectEqual(@as(f32, 97), rows.content_bottom);

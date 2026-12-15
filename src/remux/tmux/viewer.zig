@@ -1,4 +1,5 @@
 const std = @import("std");
+const arrayRepeat = @import("../array_repeat.zig").arrayRepeat;
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const testing = std.testing;
@@ -505,10 +506,10 @@ pub const Viewer = struct {
                 try writer.writeAll(@tagName(@as(TagType, self)));
                 try writer.writeAll(" = ");
 
-                inline for (info.fields) |u_field| {
-                    if (self == @field(TagType, u_field.name)) {
-                        const value = @field(self, u_field.name);
-                        switch (u_field.type) {
+                inline for (info.field_names, info.field_types) |u_name, UType| {
+                    if (self == @field(TagType, u_name)) {
+                        const value = @field(self, u_name);
+                        switch (UType) {
                             // Window embeds ArenaAllocator.State; dumping
                             // `{any}` walks freed/poisoned arena nodes.
                             []const Window => try writer.print("[{d} windows]", .{value.len}),
@@ -5616,7 +5617,7 @@ test "initial hydration captures the shown pane first, then its window, then the
     // Each pane's captures, in the order they're sent.
     var order: std.ArrayList(usize) = .empty;
     defer order.deinit(testing.allocator);
-    var captures = [_]usize{0} ** 5;
+    var captures = arrayRepeat([_]usize{0}, 5);
     for (members.items) |member| {
         if (!std.mem.startsWith(u8, member, "capture-pane ")) continue;
         const at = std.mem.lastIndexOf(u8, member, "-t %").?;
@@ -5787,7 +5788,7 @@ test "pane state ignores out of bounds scroll regions" {
 
     // Vertical tabs act as linefeeds and must scroll within the screen.
     pane.phase = .live;
-    var vertical_tabs = [_]u8{0x0b} ** 30;
+    var vertical_tabs = arrayRepeat([_]u8{0x0b}, 30);
     _ = viewer.next(.{ .tmux = .{ .output = .{
         .pane_id = 1,
         .data = &vertical_tabs,
@@ -8067,11 +8068,12 @@ test "first hydration on tmux 3.2 pauses the pane and replays output that postda
     _ = testComplete(&viewer, "3.5a");
     const listed = testComplete(&viewer, "$1 @0 1 %0 50 41 " ++ test_zoomed_layouts[0] ++ " " ++
         test_zoomed_layouts[0] ++ " zero");
-    _ = testComplete(&viewer, ""); // pause-after
 
     // The pause goes out alone: no capture until tmux has paused the pane.
+    // `listed` is the viewer's action buffer, so read it before the next reply.
     try testing.expect(testCommandWith(listed, "refresh-client -A '%0:pause'") != null);
     try testing.expect(testCommandContaining(listed, "capture-pane") == null);
+    _ = testComplete(&viewer, ""); // pause-after
     const pane = viewer.panes.get(0).?;
     try testing.expectEqual(Viewer.Pane.Phase.initial_hydrating, pane.phase);
 
@@ -8149,9 +8151,10 @@ test "first hydration on tmux 3.2 captures the panes it paused once every pause 
     _ = testComplete(&viewer, "3.5a");
     const listed = testComplete(&viewer, "$1 @0 1 %0 50 41 " ++ test_split_layouts[0] ++ " " ++
         test_split_layouts[0] ++ " zero");
-    _ = testComplete(&viewer, ""); // pause-after
+    // `listed` is the viewer's action buffer, so read it before the next reply.
     const pauses = testCommandWith(listed, "refresh-client -A '%0:pause'").?;
     try testing.expectEqual(2, pauses.members.len);
+    _ = testComplete(&viewer, ""); // pause-after
 
     // The first pause alone sends nothing.
     try expectNoCommand(testComplete(&viewer, ""));
@@ -8956,12 +8959,12 @@ test "a zoomed pane's resize keeps a cursor waiting to wrap" {
         &viewer,
         test_show_before,
         "%0;50;25;50;24;26;0;fa58,50x25,0,0{25x25,0,0,0,24x25,26,0,1};b59d,50x25,0,0,0\n%1;24;25;0;0;0;0;;",
-        &.{.{ .success = testRows(26, 49, "\n") ++ "$" ** 50 }},
+        &.{.{ .success = testRows(26, 49, "\n") ++ &arrayRepeat("$", 50) }},
     );
     try testing.expect(!pane.stale);
     try testing.expect(resize.cursorMatches(&pane.terminal_owner.terminal, 50, 24));
     testOutput(&viewer, 0, "X");
-    try expectScreen(pane, testRows(0, 25, "\n") ++ "R26", testRows(27, 49, "\n") ++ "$" ** 50 ++ "\nX");
+    try expectScreen(pane, testRows(0, 25, "\n") ++ "R26", testRows(27, 49, "\n") ++ &arrayRepeat("$", 50) ++ "\nX");
 }
 
 const TestDetourFallback = enum {
@@ -9315,7 +9318,7 @@ fn expectCellLink(
 fn expectCellForeground(pane: *Viewer.Pane, x: size.CellCountInt, y: size.CellCountInt, palette: u8) !void {
     const pin = testCell(pane, x, y);
     try testing.expectEqual(
-        @as(@import("../../terminal/style.zig").Style.Color, .{ .palette = palette }),
+        @as(@import("../../terminal/style.zig").Style.Color, .palette(palette)),
         pin.style(pin.rowAndCell().cell).fg_color,
     );
 }

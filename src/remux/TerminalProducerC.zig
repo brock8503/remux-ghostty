@@ -220,17 +220,17 @@ pub export fn ghostty_terminal_release(terminal: ?*SharedTerminal) void {
 fn expectStructLayout(comptime Zig: type, comptime C: type) !void {
     try std.testing.expectEqual(@sizeOf(Zig), @sizeOf(C));
     try std.testing.expectEqual(@alignOf(Zig), @alignOf(C));
-    inline for (std.meta.fields(Zig)) |field| {
+    inline for (comptime std.meta.fieldNames(Zig)) |name| {
         try std.testing.expectEqual(
-            @offsetOf(Zig, field.name),
-            @offsetOf(C, field.name),
+            @offsetOf(Zig, name),
+            @offsetOf(C, name),
         );
     }
 }
 
 test "terminal producer C ABI matches ghostty header" {
     const testing = std.testing;
-    const c = @import("ghostty.h");
+    const c = @import("ghostty-h");
 
     try testing.expect(@hasDecl(c, "ghostty_terminal_producer_config_new"));
     try testing.expect(@hasDecl(c, "ghostty_terminal_producer_new"));
@@ -245,19 +245,19 @@ test "terminal producer C ABI matches ghostty header" {
         @sizeOf(c.ghostty_terminal_producer_result_e),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(Result.ok)),
+        @as(c_int, @backingInt(Result.ok)),
         @as(c_int, c.GHOSTTY_TERMINAL_PRODUCER_RESULT_OK),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(Result.invalid_input)),
+        @as(c_int, @backingInt(Result.invalid_input)),
         @as(c_int, c.GHOSTTY_TERMINAL_PRODUCER_RESULT_INVALID_INPUT),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(Result.out_of_memory)),
+        @as(c_int, @backingInt(Result.out_of_memory)),
         @as(c_int, c.GHOSTTY_TERMINAL_PRODUCER_RESULT_OUT_OF_MEMORY),
     );
     try testing.expectEqual(
-        @as(c_int, @intFromEnum(Result.semantic_failure)),
+        @as(c_int, @backingInt(Result.semantic_failure)),
         @as(c_int, c.GHOSTTY_TERMINAL_PRODUCER_RESULT_SEMANTIC_FAILURE),
     );
     try expectStructLayout(Config, c.ghostty_terminal_producer_config_s);
@@ -365,7 +365,12 @@ test "terminal producer modifyOtherKeys level survives a snapshot" {
         try snapshot.terminal.encode(&producer.terminal.terminal, &stream);
 
         var source: std.Io.Reader = .fixed(destination.written());
-        var restored = try snapshot.terminal.decode(&source, testing.io, testing.allocator);
+        var restored = try snapshot.terminal.decode(
+            &source,
+            try snapshot.record.nextHeader(&source),
+            testing.io,
+            testing.allocator,
+        );
         defer restored.deinit(testing.allocator);
         try testing.expectEqual(c.level_1, restored.flags.modify_other_keys_1);
         try testing.expectEqual(c.level_2, restored.flags.modify_other_keys_2);

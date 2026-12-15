@@ -1,6 +1,7 @@
 //! Top-level libghostty C boundary for the sans-I/O tmux control client.
 
 const std = @import("std");
+const arrayRepeat = @import("../array_repeat.zig").arrayRepeat;
 const Allocator = std.mem.Allocator;
 const ControlClient = @import("client.zig").ControlClient;
 const SharedTerminal = @import("../Shared.zig");
@@ -308,22 +309,22 @@ pub const Client = struct {
             .command_complete => |completion| {
                 const command: CommandCompletion = switch (completion.result) {
                     .success => |body| .{
-                        .token = @intFromEnum(completion.token),
+                        .token = @backingInt(completion.token),
                         .status = .success,
                         .body = .fromSlice(body),
                         .cause_token = 0,
                     },
                     .error_block => |body| .{
-                        .token = @intFromEnum(completion.token),
+                        .token = @backingInt(completion.token),
                         .status = .error_block,
                         .body = .fromSlice(body),
                         .cause_token = 0,
                     },
                     .skipped_after_error => |cause| .{
-                        .token = @intFromEnum(completion.token),
+                        .token = @backingInt(completion.token),
                         .status = .skipped,
                         .body = .fromSlice(&.{}),
-                        .cause_token = @intFromEnum(cause),
+                        .cause_token = @backingInt(cause),
                     },
                 };
                 var value: Action = .{
@@ -429,7 +430,7 @@ export fn ghostty_tmux_client_enqueue_command(
     const bytes = command.slice() catch return .invalid_input;
     const token = value.control.enqueueCommand(bytes) catch |err|
         return mapClientError(err);
-    out.* = @intFromEnum(token);
+    out.* = @backingInt(token);
     return .ok;
 }
 
@@ -492,7 +493,7 @@ export fn ghostty_tmux_client_send_pane_input_tracked(
     if (bytes.len == 0) return .invalid_input;
     const token = value.control.sendPaneInputTracked(id, bytes) catch |err|
         return mapClientError(err);
-    out.* = @intFromEnum(token);
+    out.* = @backingInt(token);
     return .ok;
 }
 
@@ -511,7 +512,7 @@ export fn ghostty_tmux_client_paste_pane(
     if (bytes.len == 0) return .invalid_input;
     const token = value.control.pastePane(id, bytes) catch |err|
         return mapClientError(err);
-    out.* = @intFromEnum(token);
+    out.* = @backingInt(token);
     return .ok;
 }
 
@@ -582,7 +583,7 @@ export fn ghostty_tmux_client_pane_passthrough_stats(
         .ends = stats.unwrapper.ends,
         .foreign_escapes = stats.unwrapper.foreign_escapes,
         .recaptures_inside = stats.recaptures_inside,
-        .first_break = [_]u8{0} ** 32,
+        .first_break = arrayRepeat([_]u8{0}, 32),
         .first_break_len = @intCast(brk.len),
     };
     @memcpy(target.first_break[0..brk.len], brk);
@@ -941,10 +942,10 @@ fn openPaneTestClient(client: *Client) !void {
 fn expectStructLayout(comptime Zig: type, comptime C: type) !void {
     try std.testing.expectEqual(@sizeOf(Zig), @sizeOf(C));
     try std.testing.expectEqual(@alignOf(Zig), @alignOf(C));
-    inline for (std.meta.fields(Zig)) |field| {
+    inline for (comptime std.meta.fieldNames(Zig)) |name| {
         try std.testing.expectEqual(
-            @offsetOf(Zig, field.name),
-            @offsetOf(C, field.name),
+            @offsetOf(Zig, name),
+            @offsetOf(C, name),
         );
     }
 }
@@ -956,7 +957,7 @@ fn expectUnionLayout(comptime Zig: type, comptime C: type) !void {
 
 test "tmux C client public ABI matches ghostty header" {
     const testing = std.testing;
-    const c = @import("ghostty.h");
+    const c = @import("ghostty-h");
 
     try testing.expectEqual(@sizeOf(c_int), @sizeOf(c.ghostty_tmux_result_e));
     try testing.expectEqual(@sizeOf(c_int), @sizeOf(c.ghostty_tmux_action_tag_e));
@@ -965,22 +966,22 @@ test "tmux C client public ABI matches ghostty header" {
     try testing.expectEqual(@sizeOf(c_int), @sizeOf(c.ghostty_tmux_pane_phase_e));
     try testing.expectEqual(@sizeOf(c_int), @sizeOf(c.ghostty_tmux_topology_record_tag_e));
 
-    try testing.expectEqual(@as(c_int, @intFromEnum(Result.ok)), @as(c_int, c.GHOSTTY_TMUX_RESULT_OK));
-    try testing.expectEqual(@as(c_int, @intFromEnum(Result.callback_active)), @as(c_int, c.GHOSTTY_TMUX_RESULT_CALLBACK_ACTIVE));
-    try testing.expectEqual(@as(c_int, @intFromEnum(ActionTag.exit)), @as(c_int, c.GHOSTTY_TMUX_ACTION_EXIT));
-    try testing.expectEqual(@as(c_int, @intFromEnum(ActionTag.command_complete)), @as(c_int, c.GHOSTTY_TMUX_ACTION_COMMAND_COMPLETE));
-    try testing.expectEqual(@as(c_int, @intFromEnum(ActionTag.input_failed)), @as(c_int, c.GHOSTTY_TMUX_ACTION_INPUT_FAILED));
-    try testing.expectEqual(@as(c_int, @intFromEnum(ActionTag.subscription_changed)), @as(c_int, c.GHOSTTY_TMUX_ACTION_SUBSCRIPTION_CHANGED));
-    try testing.expectEqual(@as(c_int, @intFromEnum(ActionTag.history_truncated)), @as(c_int, c.GHOSTTY_TMUX_ACTION_HISTORY_TRUNCATED));
-    try testing.expectEqual(@as(c_int, @intFromEnum(ExitReason.server)), @as(c_int, c.GHOSTTY_TMUX_EXIT_SERVER));
-    try testing.expectEqual(@as(c_int, @intFromEnum(ExitReason.unsupported_version)), @as(c_int, c.GHOSTTY_TMUX_EXIT_UNSUPPORTED_VERSION));
-    try testing.expectEqual(@as(c_int, @intFromEnum(ExitReason.client_failure)), @as(c_int, c.GHOSTTY_TMUX_EXIT_CLIENT_FAILURE));
-    try testing.expectEqual(@as(c_int, @intFromEnum(CommandStatus.success)), @as(c_int, c.GHOSTTY_TMUX_COMMAND_SUCCESS));
-    try testing.expectEqual(@as(c_int, @intFromEnum(CommandStatus.skipped)), @as(c_int, c.GHOSTTY_TMUX_COMMAND_SKIPPED));
-    try testing.expectEqual(@as(c_int, @intFromEnum(PanePhase.hydrating)), @as(c_int, c.GHOSTTY_TMUX_PANE_HYDRATING));
-    try testing.expectEqual(@as(c_int, @intFromEnum(PanePhase.live)), @as(c_int, c.GHOSTTY_TMUX_PANE_LIVE));
-    try testing.expectEqual(@as(c_int, @intFromEnum(TopologyRecordTag.window)), @as(c_int, c.GHOSTTY_TMUX_TOPOLOGY_WINDOW));
-    try testing.expectEqual(@as(c_int, @intFromEnum(TopologyRecordTag.pane)), @as(c_int, c.GHOSTTY_TMUX_TOPOLOGY_PANE));
+    try testing.expectEqual(@as(c_int, @backingInt(Result.ok)), @as(c_int, c.GHOSTTY_TMUX_RESULT_OK));
+    try testing.expectEqual(@as(c_int, @backingInt(Result.callback_active)), @as(c_int, c.GHOSTTY_TMUX_RESULT_CALLBACK_ACTIVE));
+    try testing.expectEqual(@as(c_int, @backingInt(ActionTag.exit)), @as(c_int, c.GHOSTTY_TMUX_ACTION_EXIT));
+    try testing.expectEqual(@as(c_int, @backingInt(ActionTag.command_complete)), @as(c_int, c.GHOSTTY_TMUX_ACTION_COMMAND_COMPLETE));
+    try testing.expectEqual(@as(c_int, @backingInt(ActionTag.input_failed)), @as(c_int, c.GHOSTTY_TMUX_ACTION_INPUT_FAILED));
+    try testing.expectEqual(@as(c_int, @backingInt(ActionTag.subscription_changed)), @as(c_int, c.GHOSTTY_TMUX_ACTION_SUBSCRIPTION_CHANGED));
+    try testing.expectEqual(@as(c_int, @backingInt(ActionTag.history_truncated)), @as(c_int, c.GHOSTTY_TMUX_ACTION_HISTORY_TRUNCATED));
+    try testing.expectEqual(@as(c_int, @backingInt(ExitReason.server)), @as(c_int, c.GHOSTTY_TMUX_EXIT_SERVER));
+    try testing.expectEqual(@as(c_int, @backingInt(ExitReason.unsupported_version)), @as(c_int, c.GHOSTTY_TMUX_EXIT_UNSUPPORTED_VERSION));
+    try testing.expectEqual(@as(c_int, @backingInt(ExitReason.client_failure)), @as(c_int, c.GHOSTTY_TMUX_EXIT_CLIENT_FAILURE));
+    try testing.expectEqual(@as(c_int, @backingInt(CommandStatus.success)), @as(c_int, c.GHOSTTY_TMUX_COMMAND_SUCCESS));
+    try testing.expectEqual(@as(c_int, @backingInt(CommandStatus.skipped)), @as(c_int, c.GHOSTTY_TMUX_COMMAND_SKIPPED));
+    try testing.expectEqual(@as(c_int, @backingInt(PanePhase.hydrating)), @as(c_int, c.GHOSTTY_TMUX_PANE_HYDRATING));
+    try testing.expectEqual(@as(c_int, @backingInt(PanePhase.live)), @as(c_int, c.GHOSTTY_TMUX_PANE_LIVE));
+    try testing.expectEqual(@as(c_int, @backingInt(TopologyRecordTag.window)), @as(c_int, c.GHOSTTY_TMUX_TOPOLOGY_WINDOW));
+    try testing.expectEqual(@as(c_int, @backingInt(TopologyRecordTag.pane)), @as(c_int, c.GHOSTTY_TMUX_TOPOLOGY_PANE));
 
     try expectStructLayout(Bytes, c.ghostty_tmux_bytes_s);
     try expectStructLayout(WindowRecord, c.ghostty_tmux_window_record_s);

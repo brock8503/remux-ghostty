@@ -37,7 +37,12 @@ pub fn init(
         .alloc = alloc,
         .ref_count = .init(1),
         .renderer_claimed = .init(false),
-        .terminal = try .init(io, alloc, options),
+        // Terminal.init's other error is zero cols or rows, which the
+        // C API rejects before getting here.
+        .terminal = Terminal.init(io, alloc, options) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidValue => unreachable,
+        },
     };
     return self;
 }

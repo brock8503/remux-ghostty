@@ -29,6 +29,7 @@
 //!   the commands the client wrote and the bytes each pane's program read.
 
 const std = @import("std");
+const arrayRepeat = @import("../array_repeat.zig").arrayRepeat;
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const ControlClient = @import("client.zig").ControlClient;
@@ -604,7 +605,7 @@ test "tmux client mirrors equal a real tmux across client resizes" {
     try live.print("== {s}", .{version});
 
     const seeds = [_]u64{ 11, 2024, 90001 };
-    var totals = [_]Counts{.{}} ** 3;
+    var totals = arrayRepeat([_]Counts{.{}}, 3);
     for (modes) |mode| {
         if (!live.wants(mode)) continue;
         for (seeds) |seed| add(&totals[0], try live.run(version, .left_right, 1, mode, seed));
@@ -633,8 +634,8 @@ test "tmux client mirrors equal a real tmux across client resizes" {
 }
 
 fn add(total: *Counts, counts: Counts) void {
-    inline for (@typeInfo(Counts).@"struct".fields) |field| {
-        @field(total, field.name) += @field(counts, field.name);
+    inline for (@typeInfo(Counts).@"struct".field_names) |name| {
+        @field(total, name) += @field(counts, name);
     }
 }
 

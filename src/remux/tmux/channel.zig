@@ -5,6 +5,7 @@
 //! clock, transport, or presentation state.
 
 const std = @import("std");
+const arrayRepeat = @import("../array_repeat.zig").arrayRepeat;
 const Allocator = std.mem.Allocator;
 const CircBuf = @import("../../datastruct/main.zig").CircBuf;
 const control = @import("control.zig");
@@ -383,7 +384,7 @@ pub const Channel = struct {
     }
 
     fn mintToken(self: *Channel) CommandToken {
-        const token: CommandToken = @enumFromInt(self.next_token);
+        const token: CommandToken = @fromBackingInt(self.next_token);
         self.next_token += 1;
         return token;
     }
@@ -1070,7 +1071,7 @@ test "tmux channel preserves quoted semicolons in one command" {
 
 test "tmux channel enqueue is allocation atomic" {
     const testing = std.testing;
-    const sentinel: CommandToken = @enumFromInt(999);
+    const sentinel: CommandToken = @fromBackingInt(999);
     const texts = [_][]const u8{
         "one",
         "two",
@@ -1096,7 +1097,7 @@ test "tmux channel enqueue is allocation atomic" {
             continue;
         };
         channel.state = .running;
-        var tokens = [_]CommandToken{sentinel} ** texts.len;
+        var tokens = arrayRepeat([_]CommandToken{sentinel}, texts.len);
 
         if (channel.enqueueCommandGroup(&texts, &tokens)) |_| {
             try testing.expectEqualStrings(
@@ -1359,7 +1360,7 @@ test "tmux channel standalone commands validate inputs without mutation" {
 
 test "tmux channel standalone commands are allocation atomic" {
     const testing = std.testing;
-    const sentinel: CommandToken = @enumFromInt(999);
+    const sentinel: CommandToken = @fromBackingInt(999);
     var commands: [9]Channel.Command = undefined;
     for (&commands, [_][]const u8{
         "one",
@@ -1386,7 +1387,7 @@ test "tmux channel standalone commands are allocation atomic" {
             continue;
         };
         channel.state = .running;
-        var tokens = [_]CommandToken{sentinel} ** commands.len;
+        var tokens = arrayRepeat([_]CommandToken{sentinel}, commands.len);
 
         if (channel.enqueueCommands(&commands, &tokens)) |_| {
             try testing.expectEqualStrings(
@@ -1479,7 +1480,7 @@ test "tmux channel pending FIFO survives wrap and growth" {
         ));
     }
     try channel.feed(
-        "%begin 2 2 1\n%end 2 2 1\n" ** 6,
+        &arrayRepeat("%begin 2 2 1\n%end 2 2 1\n", 6),
         &events,
     );
 

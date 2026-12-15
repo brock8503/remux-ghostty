@@ -61,18 +61,18 @@ const Darwin = struct {
 
     fn generate() Id {
         const log = recordingLog() orelse return .null;
-        return @enumFromInt(@intFromEnum(signpost.Id.generate(log)));
+        return @fromBackingInt(@backingInt(signpost.Id.generate(log)));
     }
 
     fn forPointer(ptr: *const anyopaque) Id {
         const log = recordingLog() orelse return .null;
-        return @enumFromInt(@intFromEnum(signpost.Id.forPointer(log, @constCast(ptr))));
+        return @fromBackingInt(@backingInt(signpost.Id.forPointer(log, @constCast(ptr))));
     }
 
     fn emit(comptime name: [:0]const u8, id: Id, typ: signpost.Type) void {
         if (id == .null) return;
         const log = recordingLog() orelse return;
-        const signpost_id: signpost.Id = @enumFromInt(@intFromEnum(id));
+        const signpost_id: signpost.Id = @fromBackingInt(@backingInt(id));
         switch (typ) {
             .interval_begin => signpost.intervalBegin(log, signpost_id, name),
             .interval_end => signpost.intervalEnd(log, signpost_id, name),

@@ -3521,7 +3521,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 );
                 const fg_style = fg_style: {
                     // A link at rest, in text the program left uncoloured.
-                    if (style.fg_color == .none and
+                    if (style.fg_color.tag == .none and
                         self.remux_rest_links.contains(.{ .x = @intCast(x), .y = @intCast(y) }))
                         break :fg_style state.colors.palette[6];
                     break :fg_style style.fg(.{

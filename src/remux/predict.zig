@@ -16,6 +16,7 @@
 //! prediction back on.
 
 const std = @import("std");
+const arrayRepeat = @import("array_repeat.zig").arrayRepeat;
 const Allocator = std.mem.Allocator;
 const unicode = @import("../unicode/main.zig");
 
@@ -335,7 +336,7 @@ const testing = std.testing;
 
 /// A fake pane screen for tests: a small grid of codepoints and a cursor.
 const FakeScreen = struct {
-    cells: [4][20]u21 = [_][20]u21{[_]u21{' '} ** 20} ** 4,
+    cells: [4][20]u21 = arrayRepeat([_][20]u21{arrayRepeat([_]u21{' '}, 20)}, 4),
     row: u16 = 0,
     col: u16 = 0,
     alt: bool = false,
