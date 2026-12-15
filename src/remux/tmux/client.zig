@@ -134,6 +134,10 @@ pub const ControlClient = struct {
     };
     pub const PaneInfo = struct {
         phase: PanePhase,
+        /// tmux's own size for the pane: its layout cell less a
+        /// pane-border-status line, or the window while it's zoomed.
+        columns: usize,
+        rows: usize,
         current_command: []const u8,
         current_path: []const u8,
     };
@@ -212,6 +216,8 @@ pub const ControlClient = struct {
                 // A recapture replaces the contents only once complete.
                 .refresh_pausing, .refreshing, .live => .live,
             },
+            .columns = pane.layout_cols,
+            .rows = pane.layout_rows,
             .current_command = pane.current_command,
             .current_path = pane.current_path,
         };

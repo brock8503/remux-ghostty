@@ -270,6 +270,12 @@ pub const Viewer = struct {
     /// Oldest tmux release with every command required by pane hydration.
     pub const minimum_tmux_version = "3.1";
 
+    /// The `refresh-client -B` subscription that reports every pane's size
+    /// when tmux changes it, as `%<id> <width> <height>`. A
+    /// pane-border-status line takes a row from a pane without a layout
+    /// change, so nothing else reports it. Its reports stay with the Viewer.
+    pub const size_subscription_name = "remux-size";
+
     /// I/O implementation used for all internal state.
     io: std.Io,
 
@@ -684,6 +690,15 @@ pub const Viewer = struct {
         layout_cols: size.CellCountInt = 0,
         layout_rows: size.CellCountInt = 0,
 
+        /// Rows of the pane's cell in tmux's latest layout, or of the
+        /// window while the pane is zoomed.
+        cell_rows: size.CellCountInt = 0,
+
+        /// tmux gave the pane one row less than its cell: a
+        /// pane-border-status line takes it. tmux sends no layout change
+        /// when the option changes, so only its own pane sizes tell.
+        bordered: bool = false,
+
         /// See `PaneChange.render_hold_generation`.
         render_hold_generation: u64 = 0,
 
@@ -948,6 +963,27 @@ pub const Viewer = struct {
             if (self.replies.items.len == 0) return;
             defer self.replies.clearRetainingCapacity();
             try sink.paneReplies(self.replies.items);
+        }
+
+        /// Size the pane from a new layout cell, less the row a border
+        /// status line took from its last one.
+        fn setCell(self: *Pane, cols: size.CellCountInt, rows: size.CellCountInt) void {
+            self.cell_rows = rows;
+            self.layout_cols = cols;
+            self.layout_rows = if (self.bordered and rows > 1) rows - 1 else rows;
+        }
+
+        /// Take tmux's own size for the pane. Its cell may be older than
+        /// the size, during a resize, so only a cell one row taller or
+        /// exactly as tall says whether a border status line is on.
+        fn setTmuxSize(self: *Pane, cols: size.CellCountInt, rows: size.CellCountInt) void {
+            self.layout_cols = cols;
+            self.layout_rows = rows;
+            if (self.cell_rows == rows) {
+                self.bordered = false;
+            } else if (self.cell_rows == rows +| 1) {
+                self.bordered = true;
+            }
         }
 
         /// Retain the pane's canonical terminal for use beyond this Pane's
@@ -1390,7 +1426,9 @@ pub const Viewer = struct {
             if (pane.kitty.upload_open) open = true;
         }
         if (open == self.pause_after_raised) return false;
-        try self.queueCommands(&.{.{ .flow_control = if (open) upload_pause_after_s else pause_after_s }});
+        try self.queueCommands(&.{.{ .flow_control = .{
+            .age = if (open) upload_pause_after_s else pause_after_s,
+        } }});
         self.pause_after_raised = open;
         return true;
     }
@@ -1790,10 +1828,20 @@ pub const Viewer = struct {
                 }
                 shown_stale = true;
             },
-            // Only the host subscribes, so the change is the host's to read.
-            .subscription_changed => |info| return self.singleAction(.{
-                .subscription_changed = .{ .name = info.name, .value = info.value },
-            }),
+            // tmux changed a pane's size without a layout change: a live
+            // mirror follows, and a shown one is recaptured. Every other
+            // subscription is the host's to read.
+            .subscription_changed => |info| {
+                if (!std.mem.eql(u8, info.name, size_subscription_name)) {
+                    return self.singleAction(.{
+                        .subscription_changed = .{ .name = info.name, .value = info.value },
+                    });
+                }
+                const live = self.paneSizeReported(info.value) catch return self.defunct();
+                if (!live) return &.{};
+                self.reconcileGeometry() catch return self.defunct();
+                shown_stale = true;
+            },
             .window_renamed => |info| {
                 const changed = self.windowRenamed(info.id, info.name) catch {
                     log.warn("failed to retain window name, becoming defunct", .{});
@@ -1946,6 +1994,44 @@ pub const Viewer = struct {
         }
 
         return actions.items;
+    }
+
+    /// Take a size subscription report, `%<id> <width> <height>`. True
+    /// when it changed a live pane's size, which `reconcileGeometry`
+    /// follows. A pane being captured is resized now, as a layout change
+    /// resizes it: its captures come at tmux's new size.
+    fn paneSizeReported(self: *Viewer, value: []const u8) Terminal.ResizeError!bool {
+        const Report = struct { id: usize, cols: size.CellCountInt, rows: size.CellCountInt };
+        const report: ?Report = parsed: {
+            var it = std.mem.tokenizeScalar(u8, value, ' ');
+            const id = it.next() orelse break :parsed null;
+            const cols = it.next() orelse break :parsed null;
+            const rows = it.next() orelse break :parsed null;
+            if (it.next() != null or id.len < 2 or id[0] != '%') break :parsed null;
+            break :parsed .{
+                .id = std.fmt.parseInt(usize, id[1..], 10) catch break :parsed null,
+                .cols = std.fmt.parseInt(size.CellCountInt, cols, 10) catch break :parsed null,
+                .rows = std.fmt.parseInt(size.CellCountInt, rows, 10) catch break :parsed null,
+            };
+        };
+        const parsed = report orelse {
+            log.info("unexpected pane size report value_len={}", .{value.len});
+            return false;
+        };
+        if (parsed.cols == 0 or parsed.rows == 0) {
+            log.info("pane size report with no cells id={}", .{parsed.id});
+            return false;
+        }
+        const pane = self.panes.get(parsed.id) orelse return false;
+        if (pane.layout_cols == parsed.cols and pane.layout_rows == parsed.rows) return false;
+        pane.setTmuxSize(parsed.cols, parsed.rows);
+        if (pane.phase == .live) return true;
+        const owner = pane.terminal_owner;
+        owner.mutex.lockUncancelable(owner.terminal.io());
+        defer owner.mutex.unlock(owner.terminal.io());
+        try owner.terminal.resize(self.alloc, .{ .cols = parsed.cols, .rows = parsed.rows, .cell_size_px = keptCellSize(&owner.terminal) });
+        if (pane.active_screen == .alternate) pane.primary_stale = true;
+        return false;
     }
 
     fn windowPaneChanged(
@@ -2877,7 +2963,13 @@ pub const Viewer = struct {
                 // `pause_after_s` behind, rather than buffering it for a link
                 // that can't keep up. `refresh-client -f` exists from tmux 3.2.
                 if (self.isAtLeastTmux32()) {
-                    try self.queueCommands(&.{.{ .flow_control = pause_after_s }});
+                    // `refresh-client -B` also exists from tmux 3.2, so the
+                    // same command subscribes to pane sizes. Before it a
+                    // border status line is only seen on the next attach.
+                    try self.queueCommands(&.{.{ .flow_control = .{
+                        .age = pause_after_s,
+                        .follow_sizes = true,
+                    } }});
                     self.pause_after_raised = false;
                 }
             },
@@ -2981,7 +3073,14 @@ pub const Viewer = struct {
         };
         if (command.isHydration()) return error.HydrationFailed;
         switch (command) {
-            .pane_metadata, .user, .flow_control => return null,
+            .pane_metadata, .user => return null,
+
+            // Pane sizes then come only from layouts and pane state, as
+            // before tmux 3.2.
+            .flow_control => |flow| {
+                if (flow.follow_sizes) log.info("tmux refused pause-after and the pane size subscription", .{});
+                return null;
+            },
 
             // tmux skips the rest of a group after a failed member, so the
             // after sample always reports the outcome.
@@ -3376,8 +3475,7 @@ pub const Viewer = struct {
             data.pane_height,
         ) orelse return error.InvalidPaneGeometry;
         if (cols == 0 or rows == 0) return error.InvalidPaneGeometry;
-        pane.layout_cols = cols;
-        pane.layout_rows = rows;
+        pane.setTmuxSize(cols, rows);
 
         if (pane.phase == .refreshing and pane.recapture_screen_first) {
             // Sized first, so its own history reflows as tmux's did, then
@@ -4150,13 +4248,12 @@ pub const Viewer = struct {
                     const pane = entry.value_ptr.*;
                     gop.value_ptr.* = pane;
                     if (!fresh) break :pane;
-                    pane.layout_cols = cols;
-                    pane.layout_rows = rows;
+                    pane.setCell(cols, rows);
                     if (pane.phase != .live) {
                         const terminal_owner = pane.terminal_owner;
                         terminal_owner.mutex.lockUncancelable(terminal_owner.terminal.io());
                         defer terminal_owner.mutex.unlock(terminal_owner.terminal.io());
-                        try terminal_owner.terminal.resize(gpa_alloc, .{ .cols = cols, .rows = rows, .cell_size_px = keptCellSize(&terminal_owner.terminal) });
+                        try terminal_owner.terminal.resize(gpa_alloc, .{ .cols = pane.layout_cols, .rows = pane.layout_rows, .cell_size_px = keptCellSize(&terminal_owner.terminal) });
                         if (pane.active_screen == .alternate) pane.primary_stale = true;
                     }
                     break :pane;
@@ -4167,8 +4264,7 @@ pub const Viewer = struct {
                     .rows = rows,
                     .max_scrollback_bytes = max_scrollback,
                 });
-                pane.layout_cols = cols;
-                pane.layout_rows = rows;
+                pane.setCell(cols, rows);
                 gop.value_ptr.* = pane;
             },
         }
@@ -4529,7 +4625,7 @@ const Command = union(enum) {
     /// Have tmux pause panes the client falls this many seconds behind on
     /// (`pause-after`): `Viewer.pause_after_s`, or while a kitty upload is
     /// open `Viewer.upload_pause_after_s`.
-    flow_control: u16,
+    flow_control: FlowControl,
 
     /// Report the initial control-client grid before querying topology.
     client_size: Viewer.ClientSize,
@@ -4573,6 +4669,15 @@ const Command = union(enum) {
         /// With the cells' styles. A screen whose styled reply was too
         /// large is captured again without them.
         styled: bool,
+    };
+
+    pub const FlowControl = struct {
+        age: u16,
+
+        /// Also subscribe to every pane's size,
+        /// `Viewer.size_subscription_name`: once, at attach. tmux takes both
+        /// flags from 3.2 and answers them in one block.
+        follow_sizes: bool = false,
     };
 
     pub fn deinit(self: Command, alloc: Allocator) void {
@@ -4709,7 +4814,13 @@ const Command = union(enum) {
                 .{comptime Format.tmux_version.comptimeFormat()},
             )),
 
-            .flow_control => |age| try writer.print("refresh-client -f pause-after={d}", .{age}),
+            .flow_control => |flow| {
+                try writer.print("refresh-client -f pause-after={d}", .{flow.age});
+                if (flow.follow_sizes) try writer.writeAll(
+                    " -B '" ++ Viewer.size_subscription_name ++
+                        ":%*:#{pane_id} #{pane_width} #{pane_height}'",
+                );
+            },
 
             .client_size, .resize_client => |client_size| try writer.print(
                 "refresh-client -C {d}x{d}",
@@ -9845,4 +9956,142 @@ test "a recaptured pane does not swallow output after an unterminated passthroug
     const contents = try pane.terminal_owner.terminal.plainString(testing.allocator);
     defer testing.allocator.free(contents);
     try testing.expectEqualStrings("SNAPok", contents);
+}
+
+/// A one-pane window 20x10 whose pane tmux makes 20x9: a pane-border-status
+/// line takes one row of its layout cell.
+const test_border_layout = "9ede,20x10,0,0,1";
+const test_border_taller_layout = "a6de,20x12,0,0,1";
+
+fn testBorderAttach(viewer: *Viewer) !void {
+    try testAttach(
+        viewer,
+        "3.5a",
+        "$1 @1 1 %1 20 10 " ++ test_border_layout ++ " " ++ test_border_layout ++ " one",
+        testStateLine(1, 20, 9),
+    );
+}
+
+fn testBorderLayoutChange(viewer: *Viewer, layout: []const u8) []const Viewer.Action {
+    return viewer.next(.{ .tmux = .{ .layout_change = .{
+        .window_id = 1,
+        .layout = layout,
+        .visible_layout = layout,
+        .raw_flags = "*",
+    } } });
+}
+
+fn testSizeReport(viewer: *Viewer, value: []const u8) []const Viewer.Action {
+    return viewer.next(.{ .tmux = .{ .subscription_changed = .{
+        .name = Viewer.size_subscription_name,
+        .value = value,
+    } } });
+}
+
+test "viewer follows pane sizes on tmux 3.2 and not on 3.1" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    var sent: std.ArrayList(u8) = .empty;
+    defer sent.deinit(testing.allocator);
+    try testStartupCommands(&viewer, "3.2a", &sent);
+    try testing.expect(std.mem.containsAtLeast(u8, sent.items, 1, "refresh-client -f pause-after=10 -B 'remux-size:%*:#{pane_id} #{pane_width} #{pane_height}'"));
+
+    var old = try Viewer.init(testing.io, testing.allocator, .{});
+    defer old.deinit();
+    var old_sent: std.ArrayList(u8) = .empty;
+    defer old_sent.deinit(testing.allocator);
+    try testStartupCommands(&old, "3.1c", &old_sent);
+    try testing.expect(!std.mem.containsAtLeast(u8, old_sent.items, 1, "refresh-client -B"));
+}
+
+// tmux 3.2 and later answer the subscription with the pause-after.
+test "a refused pane size subscription is dropped without a trace" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    var sent: std.ArrayList(u8) = .empty;
+    defer sent.deinit(testing.allocator);
+    try testStartupCommands(&viewer, "3.5a", &sent);
+    _ = testComplete(&viewer, "$1 @1 1 %1 20 10 " ++ test_border_layout ++ " " ++ test_border_layout ++ " one");
+    try testing.expect(viewer.command_queue.first().?.command.flow_control.follow_sizes);
+    const refused = viewer.next(.{ .tmux = .{ .block_err = testClientBlock("unknown flag -B") } });
+    for (refused) |action| try testing.expect(action == .command);
+    try testing.expect(viewer.state != .defunct);
+}
+
+test "a pane a border status line shortens keeps its row across a layout change" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testBorderAttach(&viewer);
+    const pane = viewer.panes.get(1).?;
+    try testing.expectEqual(9, pane.terminal_owner.terminal.rows);
+
+    // A layout change that leaves the cell as it was leaves the pane alone.
+    try expectNoCommand(testBorderLayoutChange(&viewer, test_border_layout));
+    try testing.expectEqual(9, pane.terminal_owner.terminal.rows);
+    try testing.expect(!pane.stale);
+
+    // A taller cell gives the pane the same row less.
+    _ = testBorderLayoutChange(&viewer, test_border_taller_layout);
+    try testing.expectEqual(11, pane.terminal_owner.terminal.rows);
+    try testing.expectEqual(20, pane.terminal_owner.terminal.cols);
+}
+
+test "a pane size report resizes a live mirror tmux resized without a layout change" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testAttach(
+        &viewer,
+        "3.5a",
+        "$1 @1 1 %1 20 10 " ++ test_border_layout ++ " " ++ test_border_layout ++ " one",
+        testStateLine(1, 20, 10),
+    );
+    const pane = viewer.panes.get(1).?;
+    try testing.expectEqual(10, pane.terminal_owner.terminal.rows);
+
+    // pane-border-status turned on: tmux sends no layout change.
+    const reported = testSizeReport(&viewer, "%1 20 9");
+    try testing.expectEqual(9, pane.terminal_owner.terminal.rows);
+    var windows = false;
+    for (reported) |action| switch (action) {
+        .subscription_changed => return error.TestUnexpectedResult,
+        .windows => windows = true,
+        else => {},
+    };
+    try testing.expect(windows);
+    try testing.expectEqual(9, pane.layout_rows);
+
+    // The same size again changes nothing.
+    try testing.expectEqual(0, testSizeReport(&viewer, "%1 20 9").len);
+
+    // A later layout change keeps the border's row.
+    _ = testBorderLayoutChange(&viewer, test_border_taller_layout);
+    try testing.expectEqual(11, pane.terminal_owner.terminal.rows);
+
+    // Turned off again.
+    _ = testSizeReport(&viewer, "%1 20 12");
+    try testing.expectEqual(12, pane.terminal_owner.terminal.rows);
+}
+
+test "a pane size report for an unknown pane or in a bad shape is ignored" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testBorderAttach(&viewer);
+    try testing.expectEqual(0, testSizeReport(&viewer, "%7 20 9").len);
+    try testing.expectEqual(0, testSizeReport(&viewer, "%1 20").len);
+    try testing.expectEqual(0, testSizeReport(&viewer, "%1 0 9").len);
+    try testing.expectEqual(0, testSizeReport(&viewer, "1 20 9").len);
+    try testing.expectEqual(9, viewer.panes.get(1).?.terminal_owner.terminal.rows);
+    try testing.expect(viewer.state != .defunct);
+}
+
+test "another subscription still goes to the host" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testBorderAttach(&viewer);
+    const actions = viewer.next(.{ .tmux = .{ .subscription_changed = .{
+        .name = "voicemux-hist",
+        .value = "%1 3",
+    } } });
+    try testing.expectEqual(1, actions.len);
+    try testing.expectEqualStrings("voicemux-hist", actions[0].subscription_changed.name);
 }

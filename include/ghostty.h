@@ -1395,6 +1395,10 @@ typedef struct {
   size_t y;
   size_t width;
   size_t height;
+  // tmux's own size for the pane: its layout cell less a pane-border-status
+  // line, or the window while the pane is zoomed.
+  size_t columns;
+  size_t rows;
   ghostty_tmux_pane_phase_e phase;
   // Borrowed for the duration of the topology visitor callback.
   ghostty_tmux_bytes_s current_command;

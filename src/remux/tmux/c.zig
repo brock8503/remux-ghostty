@@ -95,6 +95,8 @@ pub const PaneRecord = extern struct {
     y: usize,
     width: usize,
     height: usize,
+    columns: usize,
+    rows: usize,
     phase: PanePhase,
     current_command: Bytes,
     current_path: Bytes,
@@ -715,6 +717,8 @@ fn visitLayout(
                     .y = layout.y,
                     .width = layout.width,
                     .height = layout.height,
+                    .columns = info.columns,
+                    .rows = info.rows,
                     .current_command = .fromSlice(info.current_command),
                     .current_path = .fromSlice(info.current_path),
                     .phase = switch (info.phase) {
@@ -1658,6 +1662,8 @@ test "tmux C client topology and retained terminal lifetime" {
     try testing.expectEqual(0, first.y);
     try testing.expectEqual(83, first.width);
     try testing.expectEqual(20, first.height);
+    try testing.expectEqual(83, first.columns);
+    try testing.expectEqual(20, first.rows);
     try testing.expectEqual(PanePhase.hydrating, first.phase);
 
     try testing.expectEqual(TopologyRecordTag.pane, context.records[2].tag);
