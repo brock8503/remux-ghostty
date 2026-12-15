@@ -45,6 +45,15 @@ comptime {
     // config in the future but for now we always just export it.
     _ = @import("benchmark/main.zig").CApi;
 
+    // Sans-I/O tmux control-mode embedding API.
+    _ = @import("remux/tmux/c.zig");
+
+    // Generic terminal producer and shared terminal lifetime API.
+    _ = @import("remux/TerminalProducerC.zig");
+
+    // Renderer-only surface over an externally owned terminal.
+    _ = @import("remux/TerminalSurfaceC.zig").CAPI;
+
     // Force-reference our memset override so its export is emitted
     // when its needed. See quirks_memset.zig for lots of details.
     _ = @import("quirks_memset.zig");
