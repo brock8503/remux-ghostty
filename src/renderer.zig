@@ -17,6 +17,7 @@ pub const Backend = @import("renderer/backend.zig").Backend;
 pub const GenericRenderer = @import("renderer/generic.zig").Renderer;
 pub const Metal = @import("renderer/Metal.zig");
 pub const OpenGL = @import("renderer/OpenGL.zig");
+pub const EventSink = @import("renderer/EventSink.zig").EventSink;
 pub const Options = @import("renderer/Options.zig");
 pub const Overlay = @import("renderer/Overlay.zig");
 pub const Thread = @import("renderer/Thread.zig");
@@ -61,9 +62,11 @@ test {
     _ = Renderer;
 
     _ = cursor;
+    _ = @import("renderer/frame_pacer.zig");
     _ = message;
     _ = shadertoy;
     _ = size;
+    _ = EventSink;
     _ = Thread;
     _ = State;
 }

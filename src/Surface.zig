@@ -582,8 +582,8 @@ pub fn init(
             .config = renderer_config,
             .font_grid = font_grid,
             .size = size,
-            .surface_mailbox = .{ .surface = self, .app = app_mailbox },
-            .rt_surface = rt_surface,
+            .event_sink = .{ .surface_mailbox = .{ .surface = self, .app = app_mailbox } },
+            .rt_surface = apprt.rendererSurface(rt_surface),
             .thread = &self.renderer_thread,
         });
     };
@@ -598,7 +598,7 @@ pub fn init(
     var render_thread = try rendererpkg.Thread.init(
         alloc,
         config,
-        rt_surface,
+        apprt.rendererSurface(rt_surface),
         &self.renderer,
         &self.renderer_state,
     );

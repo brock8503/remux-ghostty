@@ -13,6 +13,8 @@ const apprt = @import("../apprt.zig");
 const configpkg = @import("../config.zig");
 const terminalpkg = @import("../terminal/main.zig");
 const BlockingQueue = @import("../datastruct/main.zig").BlockingQueue;
+const frame_signpost = @import("../remux/frame_signpost.zig");
+const frame_pacer = @import("frame_pacer.zig");
 
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.renderer_thread);
@@ -49,6 +51,18 @@ render_h: xev.Timer,
 render_c: xev.Completion = .{},
 render_c_cancel: xev.Completion = .{},
 
+/// The timer that renders a wakeup deferred by the minimum frame interval.
+coalesce_h: xev.Timer,
+coalesce_c: xev.Completion = .{},
+
+/// Minimum milliseconds between renders started by wakeups. Zero renders on
+/// every wakeup. The embedder sets it before the thread starts; remux
+/// surfaces streaming tmux output use it to cap frame updates during a burst.
+min_frame_interval_ms: u32 = 0,
+
+/// When the last wakeup or coalesced render ran, on the loop's clock.
+last_wakeup_render_ms: ?i64 = null,
+
 /// The kind of work the currently scheduled animation wake needs,
 /// stored when the timer is armed.
 animation_wake: rendererpkg.Renderer.AnimationWake.Kind = .draw,
@@ -67,7 +81,7 @@ cursor_c_cancel: xev.Completion = .{},
 compression: Compression = undefined,
 
 /// The surface we're rendering to.
-surface: *apprt.Surface,
+surface: *apprt.RendererSurface,
 
 /// The underlying renderer implementation.
 renderer: *rendererpkg.Renderer,
@@ -98,6 +112,10 @@ flags: packed struct {
     /// This is true when the view is focused. This defaults to true
     /// and it is up to the apprt to set the correct value.
     focused: bool = true,
+
+    /// This is true when a frame was requested since the last render. A
+    /// requested frame is rendered and drawn even while the view is hidden.
+    frame_requested: bool = false,
 } = .{},
 
 pub const DerivedConfig = struct {
@@ -116,7 +134,7 @@ pub const DerivedConfig = struct {
 pub fn init(
     alloc: Allocator,
     config: *const configpkg.Config,
-    surface: *apprt.Surface,
+    surface: *apprt.RendererSurface,
     renderer_impl: *rendererpkg.Renderer,
     state: *rendererpkg.State,
 ) !Thread {
@@ -135,6 +153,10 @@ pub fn init(
     // The primary timer for rendering.
     var render_h = try xev.Timer.init();
     errdefer render_h.deinit();
+
+    // Renders a wakeup that came inside the minimum frame interval.
+    var coalesce_h = try xev.Timer.init();
+    errdefer coalesce_h.deinit();
 
     // Draw now async, see comments.
     var draw_now = try xev.Async.init();
@@ -155,6 +177,7 @@ pub fn init(
         .wakeup = wakeup_h,
         .stop = stop_h,
         .render_h = render_h,
+        .coalesce_h = coalesce_h,
         .draw_now = draw_now,
         .cursor_h = cursor_timer,
         .surface = surface,
@@ -178,6 +201,7 @@ pub fn deinit(self: *Thread) void {
     self.stop.deinit();
     self.wakeup.deinit();
     self.render_h.deinit();
+    self.coalesce_h.deinit();
     self.draw_now.deinit();
     self.cursor_h.deinit();
     if (comptime terminalpkg.compression_enabled)
@@ -208,14 +232,22 @@ fn threadMain_(self: *Thread) !void {
     }
 
     // Setup our crash metadata
-    crash.sentry.thread_state = .{
-        .type = .renderer,
-        .surface = self.renderer.surface_mailbox.surface,
+    crash.sentry.thread_state = switch (self.renderer.event_sink) {
+        .surface_mailbox => |mailbox| .{
+            .type = .renderer,
+            .surface = mailbox.surface,
+        },
+        .callbacks => null,
     };
     defer crash.sentry.thread_state = null;
 
     // Setup our thread QoS
     self.setQosClass();
+
+    // Apply non-default state before loop setup can install or start any
+    // rendering callbacks.
+    if (!self.flags.focused) try self.renderer.setFocus(false);
+    if (!self.flags.visible) self.renderer.setVisible(false);
 
     // Run our loop start/end callbacks if the renderer cares.
     const has_loop = @hasDecl(rendererpkg.Renderer, "loopEnter");
@@ -236,8 +268,9 @@ fn threadMain_(self: *Thread) !void {
     // Send an initial wakeup message so that we render right away.
     try self.wakeup.notify();
 
-    // Start blinking the cursor.
-    self.cursor_h.run(
+    // Start blinking the cursor. The cursor blinks only while focused, so a
+    // surface that starts unfocused starts blinking on its focus message.
+    if (self.flags.focused) self.cursor_h.run(
         &self.loop,
         &self.cursor_c,
         cursorBlinkInterval(),
@@ -331,6 +364,8 @@ fn drainMailbox(self: *Thread) !void {
                 // check the visible state themselves to control their behavior.
             },
 
+            .request_frame => self.flags.frame_requested = true,
+
             .focus => |v| focus: {
                 // If our state didn't change we do nothing.
                 if (self.flags.focused == v) break :focus;
@@ -402,6 +437,16 @@ fn drainMailbox(self: *Thread) !void {
             .presentation_health => |v| self.renderer.setPresentationHealth(v),
 
             .resize => |v| self.renderer.setScreenSize(v),
+
+            .bottom_overscan_rows => |v| {
+                self.renderer.setBottomOverscanRows(v);
+                self.renderer.markDirty();
+            },
+
+            .top_overscan_rows => |v| {
+                self.renderer.setTopOverscanRows(v);
+                self.renderer.markDirty();
+            },
 
             .change_config => |config| {
                 defer config.alloc.destroy(config.thread);
@@ -486,34 +531,59 @@ fn wakeupCallback(
 
     // When we wake up, we check the mailbox. Mailbox producers should
     // wake up our thread after publishing.
-    t.drainMailbox() catch |err|
+    t.drainMailbox() catch |err| {
         log.err("error draining mailbox err={}", .{err});
 
-    // Render immediately
-    _ = renderCallback(t, undefined, undefined, {});
+        // Async notifications may be coalesced, so ensure messages after the
+        // failed one receive another opportunity to drain.
+        t.wakeup.notify() catch |notify_err|
+            log.err("error rescheduling mailbox drain err={}", .{notify_err});
+    };
+
+    // Render now, or once the minimum frame interval since the last render
+    // has passed; a render already pending covers this wakeup too.
+    switch (frame_pacer.decide(
+        t.loop.now(),
+        t.last_wakeup_render_ms,
+        t.min_frame_interval_ms,
+        t.coalesce_c.state() == .active,
+    )) {
+        .now => {
+            t.last_wakeup_render_ms = t.loop.now();
+            _ = renderCallback(t, undefined, undefined, {});
+        },
+        .after_ms => |delay| t.coalesce_h.run(
+            &t.loop,
+            &t.coalesce_c,
+            delay,
+            Thread,
+            t,
+            coalescedRenderCallback,
+        ),
+        .pending => {},
+    }
 
     // PageList mutations maintain their own compression dirty state. Checking
     // it here covers output, resize, and viewport scrolling uniformly.
     t.compression.wake(t);
 
-    // The below is not used anymore but if we ever want to introduce
-    // a configuration to introduce a delay to coalesce renders, we can
-    // use this.
-    //
-    // // If the timer is already active then we don't have to do anything.
-    // if (t.render_c.state() == .active) return .rearm;
-    //
-    // // Timer is not active, let's start it
-    // t.render_h.run(
-    //     &t.loop,
-    //     &t.render_c,
-    //     10,
-    //     Thread,
-    //     t,
-    //     renderCallback,
-    // );
-
     return .rearm;
+}
+
+/// Renders the wakeups the minimum frame interval deferred.
+fn coalescedRenderCallback(
+    self_: ?*Thread,
+    loop: *xev.Loop,
+    c: *xev.Completion,
+    r: xev.Timer.RunError!void,
+) xev.CallbackAction {
+    const t = self_ orelse return .disarm;
+    _ = r catch |err| switch (err) {
+        error.Canceled => return .disarm,
+        else => unreachable,
+    };
+    t.last_wakeup_render_ms = t.loop.now();
+    return renderCallback(t, loop, c, {});
 }
 
 fn drawNowCallback(
@@ -567,20 +637,41 @@ fn renderCallback(
     // If we're not visible there's no point spending CPU rebuilding cells —
     // we'll catch up when the .visible mailbox message flips us back on.
     // Kitty graphics animations pause with us and resume on visibility.
-    if (!t.flags.visible) return .disarm;
+    // A requested frame is still rendered and drawn once.
+    const requested = t.flags.frame_requested;
+    t.flags.frame_requested = false;
+    if (!t.flags.visible and !requested) return .disarm;
+
+    // Each surface renders on its own thread, so its intervals don't overlap.
+    const signpost_id = frame_signpost.forPointer(t);
 
     // Update our frame data
+    frame_signpost.begin("Update frame", signpost_id);
     t.renderer.updateFrame(
         t.state,
         t.flags.cursor_blink_visible,
     ) catch |err|
         log.warn("error rendering err={}", .{err});
+    frame_signpost.end("Update frame", signpost_id);
 
-    // Draw
-    t.drawFrame(false);
+    // Draw. A requested frame draws now, even while hidden. A hidden
+    // surface then releases the GPU resources the draw rebuilt, as hiding
+    // it did; the layer keeps the published frame, whose surface the
+    // present retained.
+    frame_signpost.begin("Draw frame", signpost_id);
+    if (requested) {
+        t.renderer.drawFrame(false) catch |err|
+            log.warn("error drawing err={}", .{err});
+        if (!t.flags.visible) {
+            t.renderer.draw_mutex.lockUncancelable(global.io());
+            defer t.renderer.draw_mutex.unlock(global.io());
+            t.renderer.releaseGpuResources();
+        }
+    } else t.drawFrame(false);
+    frame_signpost.end("Draw frame", signpost_id);
 
     // Schedule the next animation wake, if the renderer needs one.
-    t.armAnimationTimer();
+    if (t.flags.visible) t.armAnimationTimer();
 
     return .disarm;
 }
