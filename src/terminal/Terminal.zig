@@ -117,6 +117,10 @@ flags: packed struct {
     // this to false and we act in mode 1 by default.
     modify_other_keys_2: bool = false,
 
+    // Remux: set via ESC[>4;1m. Keys are encoded the same as by default, but a
+    // host that sends plain keys when nothing was asked for needs to know.
+    modify_other_keys_1: bool = false,
+
     /// The mouse event mode and format. These are set to the last
     /// set mode in modes. You can't get the right event/format to use
     /// based on modes alone because modes don't show you what order
@@ -167,6 +171,12 @@ flags: packed struct {
     /// Dirty flags for the renderer.
     dirty: Dirty = .{},
 } = .{},
+
+/// Rows scrolled off the top of a scroll region that starts below the first
+/// row, on a screen with scrollback. They don't enter scrollback here, but
+/// tmux moves them into its history, so a tmux mirror watches this count to
+/// tell when its history no longer matches.
+region_rows_scrolled_out: u64 = 0,
 
 /// The various color configurations a terminal maintains and that can
 /// be set dynamically via OSC, with defaults usually coming from a
@@ -318,7 +328,7 @@ pub const Options = struct {
         // libghostty we start with a much lower limit since this is an
         // embedded library and we want to be more conservative with memory
         // usage by default.
-        .lib => 10 * 1000 * 1000, // 10MB
+        .lib => Screen.lib_kitty_image_storage_limit, // 64MB
     },
 
     /// The limits for what medium types are allowed for Kitty image loading.
@@ -3117,6 +3127,10 @@ pub fn index(self: *Terminal) !void {
             return;
         }
 
+        if (self.scrolling_region.top != 0 and !screen.no_scrollback) {
+            self.region_rows_scrolled_out +%= 1;
+        }
+
         // Slow path for left and right scrolling region margins.
         // scrollUp handles the kitty image adjustment itself.
         if (self.scrolling_region.left != 0 or
@@ -3480,6 +3494,11 @@ pub fn scrollUp(self: *Terminal, count: usize) !void {
         self.screens.active.cursorAbsolute(0, self.scrolling_region.bottom);
         for (0..adjusted_count) |_| try self.screens.active.cursorScrollAbove();
         return;
+    }
+
+    if (self.scrolling_region.top != 0 and !self.screens.active.no_scrollback) {
+        const region_height = self.scrolling_region.bottom - self.scrolling_region.top + 1;
+        self.region_rows_scrolled_out +%= @min(count, region_height);
     }
 
     // Move to the top of the scroll region
@@ -4639,6 +4658,17 @@ pub fn eraseDisplay(
 
             // Unsets pending wrap state. Should be done by eraseLine.
             assert(!self.screens.active.cursor.pending_wrap);
+
+            if (comptime build_options.kitty_graphics) {
+                // Pictures in the erased cells go with their text.
+                self.screens.active.kitty_images.clearBelow(
+                    self.io(),
+                    self.screens.active.alloc,
+                    self,
+                    self.screens.active.cursor.x,
+                    self.screens.active.cursor.y,
+                );
+            }
         },
 
         .above => {
@@ -6045,6 +6075,7 @@ pub fn softReset(self: *Terminal) void {
 
     self.status_display = .main;
     self.flags.modify_other_keys_2 = false;
+    self.flags.modify_other_keys_1 = false;
     self.flags.xt_checksum = self.default_xt_checksum;
     self.setCursorStyle(.default);
 
