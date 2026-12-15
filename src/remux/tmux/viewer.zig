@@ -1,0 +1,9845 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const ArenaAllocator = std.heap.ArenaAllocator;
+const testing = std.testing;
+const assert = @import("../../quirks.zig").inlineAssert;
+const size = @import("../../terminal/size.zig");
+const CircBuf = @import("../../datastruct/main.zig").CircBuf;
+const CursorStyle = @import("../../terminal/cursor.zig").Style;
+const Hyperlink = @import("../../terminal/hyperlink.zig").Hyperlink;
+const Screen = @import("../../terminal/Screen.zig");
+const Selection = @import("../../terminal/Selection.zig");
+const formatter = @import("../../terminal/formatter.zig");
+const ScreenSet = @import("../../terminal/ScreenSet.zig");
+const Style = @import("../../terminal/style.zig").Style;
+const SharedTerminal = @import("../Shared.zig");
+const Terminal = @import("../../terminal/Terminal.zig");
+const TerminalStream = @import("../../terminal/stream_terminal.zig").Stream;
+const passthrough = @import("passthrough.zig");
+const kitty_cache = @import("kitty_cache.zig");
+
+/// The pixel size of one cell the surface gave `t`, kept across tmux's
+/// cell-only resizes so Kitty images keep their pixel geometry.
+fn keptCellSize(t: *const Terminal) @FieldType(Terminal.Resize, "cell_size_px") {
+    if (t.width_px == 0 or t.height_px == 0 or t.cols == 0 or t.rows == 0) return null;
+    return .{ .width = t.width_px / t.cols, .height = t.height_px / t.rows };
+}
+const mouse = @import("../../terminal/mouse.zig");
+const RGB = @import("../../terminal/color.zig").RGB;
+const Layout = @import("../../terminal/tmux/layout.zig").Layout;
+const control = @import("control.zig");
+const output = @import("output.zig");
+const PendingRemainder = @import("pending.zig").Remainder;
+const resize = @import("resize.zig");
+const predict = @import("../predict.zig");
+
+const log = std.log.scoped(.terminal_tmux_viewer);
+
+/// An incomplete UTF-8 sequence at the end of ignored hydration output.
+/// A valid sequence can have at most three bytes before its final byte.
+const Utf8Carry = struct {
+    bytes: [3]u8 = undefined,
+    len: u2 = 0,
+
+    fn update(self: *Utf8Carry, data: []const u8) void {
+        var tail: [6]u8 = undefined;
+        var tail_len: usize = 0;
+
+        if (data.len < self.bytes.len) {
+            const carry = self.slice();
+            @memcpy(tail[0..carry.len], carry);
+            tail_len = carry.len;
+        }
+
+        const data_tail = data[data.len -| self.bytes.len..];
+        @memcpy(tail[tail_len..][0..data_tail.len], data_tail);
+        tail_len += data_tail.len;
+
+        const suffix = incompleteUtf8Suffix(tail[0..tail_len]);
+        @memcpy(self.bytes[0..suffix.len], suffix);
+        self.len = @intCast(suffix.len);
+    }
+
+    fn slice(self: *const Utf8Carry) []const u8 {
+        return self.bytes[0..self.len];
+    }
+
+    fn clear(self: *Utf8Carry) void {
+        self.len = 0;
+    }
+
+    fn incompleteUtf8Suffix(data: []const u8) []const u8 {
+        if (data.len == 0) return &.{};
+
+        var start = data.len - 1;
+        while (start > 0 and isContinuation(data[start])) start -= 1;
+
+        const expected_len: usize = switch (data[start]) {
+            0xC2...0xDF => 2,
+            0xE0...0xEF => 3,
+            0xF0...0xF4 => 4,
+            else => return &.{},
+        };
+        const actual_len = data.len - start;
+        if (actual_len >= expected_len) return &.{};
+        for (data[start + 1 ..]) |byte| {
+            if (!isContinuation(byte)) return &.{};
+        }
+
+        return data[start..];
+    }
+
+    fn isContinuation(byte: u8) bool {
+        return byte >= 0x80 and byte <= 0xBF;
+    }
+};
+
+/// Terminal state that must not affect replay of a captured grid. The pen,
+/// the character sets and an open hyperlink are the program's, and tmux
+/// reports none of them: the replay runs without them, and they're put back
+/// on the screen the program is on.
+const SnapshotReplayState = struct {
+    modes: @FieldType(Terminal, "modes"),
+    scrolling_region: Terminal.ScrollingRegion,
+
+    /// The screen active when the replay began, and the program's state on
+    /// it. Owns `hyperlink`.
+    screen_key: ScreenSet.Key,
+    pen: Style,
+    charset: Screen.CharsetState,
+    hyperlink: ?Hyperlink,
+
+    /// The pen of the replayed screen, when it isn't that one.
+    replayed_pen: ?Style,
+
+    /// Make `key`'s screen active for the replay of its grid.
+    fn begin(terminal: *Terminal, key: ScreenSet.Key) !SnapshotReplayState {
+        const screen = terminal.screens.active;
+        const hyperlink: ?Hyperlink = if (screen.cursor.hyperlink) |link| try link.dupe(screen.alloc) else null;
+        errdefer if (hyperlink) |link| link.deinit(screen.alloc);
+        const screen_key = terminal.screens.active_key;
+        screen.endHyperlink();
+        _ = try terminal.switchScreen(key);
+
+        const replayed = terminal.screens.active;
+        const saved: SnapshotReplayState = .{
+            .modes = terminal.modes,
+            .scrolling_region = terminal.scrolling_region,
+            .screen_key = screen_key,
+            .pen = screen.cursor.style,
+            .charset = screen.charset,
+            .hyperlink = hyperlink,
+            .replayed_pen = if (replayed == screen) null else replayed.cursor.style,
+        };
+        replayed.charset = .{};
+        try terminal.setAttribute(.unset);
+        terminal.modes.set(.insert, false);
+        terminal.modes.set(.origin, false);
+        terminal.modes.set(.linefeed, true);
+        terminal.modes.set(.wraparound, true);
+        terminal.modes.set(.enable_left_and_right_margin, false);
+        terminal.scrolling_region = .{
+            .top = 0,
+            .bottom = terminal.rows - 1,
+            .left = 0,
+            .right = terminal.cols - 1,
+        };
+        return saved;
+    }
+
+    fn restore(self: SnapshotReplayState, terminal: *Terminal) void {
+        terminal.modes = self.modes;
+        terminal.scrolling_region = self.scrolling_region;
+        if (self.replayed_pen) |pen| restorePen(terminal.screens.active, pen);
+
+        // The screen exists, so switching back to it can't fail. The switch
+        // ends a hyperlink the replay left open and brings the replay's
+        // character sets along, so they're put back after it.
+        _ = terminal.switchScreen(self.screen_key) catch unreachable;
+        const screen = terminal.screens.active;
+        screen.charset = self.charset;
+        restorePen(screen, self.pen);
+        if (self.hyperlink) |link| {
+            defer link.deinit(screen.alloc);
+            reopenHyperlink(screen, link);
+        }
+    }
+
+    /// As DECRC does, a pen that can't be restored is lost, not the cells.
+    fn restorePen(screen: *Screen, pen: Style) void {
+        screen.cursor.style = pen;
+        screen.manualStyleUpdate() catch |err| {
+            log.warn("failed to restore the pen after a replay err={}", .{err});
+            screen.cursor.style = .{};
+            screen.manualStyleUpdate() catch unreachable;
+        };
+    }
+
+    /// Open the hyperlink again with its own id, so cells printed after the
+    /// replay belong to the same link as those before it.
+    fn reopenHyperlink(screen: *Screen, link: Hyperlink) void {
+        const result = switch (link.id) {
+            .explicit => |id| screen.startHyperlink(link.uri, id),
+            .implicit => |id| implicit: {
+                const next = screen.cursor.hyperlink_implicit_id;
+                screen.cursor.hyperlink_implicit_id = id;
+                defer screen.cursor.hyperlink_implicit_id = next;
+                break :implicit screen.startHyperlink(link.uri, null);
+            },
+        };
+        result catch |err| log.warn("failed to reopen a hyperlink after a replay err={}", .{err});
+    }
+};
+
+// TODO: A list of TODOs as I think about them.
+// - We need to make startup more robust so session and block can happen
+//   out of order.
+// - We should note what the active window pane is on the tmux side;
+//   we can use this at least for initial focus.
+
+// NOTE: There is some fragility here that can possibly break if tmux
+// changes their implementation. In particular, the order of notifications
+// and assurances about what is sent when are based on reading the tmux
+// source code as of Dec, 2025. These aren't documented as fixed.
+//
+// I've tried not to depend on anything that seems like it'd change
+// in the future. For example, it seems reasonable that command output
+// always comes before session attachment. But, I am noting this here
+// in case something breaks in the future we can consider it. We should
+// be able to easily unit test all variations seen in the real world.
+
+/// The initial capacity of the command queue. We dynamically resize
+/// as necessary so the initial value isn't that important, but if we
+/// want to feel good about it we should make it large enough to support
+/// our most realistic use cases without resizing.
+const COMMAND_QUEUE_INITIAL = 8;
+
+/// A viewer is a tmux control mode client that attempts to create
+/// a remote view of a tmux session, including providing the ability to send
+/// new input to the session.
+///
+/// This is the primary use case for tmux control mode, but technically
+/// tmux control mode clients can do anything a normal tmux client can do,
+/// so the `control.zig` and other files in this folder are more general
+/// purpose.
+///
+/// This struct helps move through a state machine of connecting to a tmux
+/// session, negotiating capabilities, listing window state, etc.
+///
+/// ## Viewer Lifecycle
+///
+/// The viewer waits for tmux's initial response and session notification,
+/// then enters its command queue. It queries the tmux version and the complete
+/// window layout. Every newly discovered pane is hydrated by one ordered
+/// command group:
+///
+/// ```
+/// pane state -> primary history -> saved primary -> current screen -> pending
+/// ```
+///
+/// Tmux returns one FIFO response block for each command. Output received
+/// before a pane's final pending response is covered by the snapshots and is
+/// not rendered independently. The pane becomes live only after its canonical
+/// screen, cursors, modes, and retained VT parser state are restored.
+///
+/// tmux refuses a capture for a pane that closed before its group ran and
+/// skips the rest of the group. The panes of that group it still lists
+/// afterwards are hydrated again by a new group.
+///
+/// ## Error Handling
+///
+/// At any point, if an unrecoverable error occurs or tmux sends `%exit`,
+/// the viewer transitions to the `defunct` state and emits an `.exit` action.
+///
+/// A capture whose reply is too large for the control parser is taken again
+/// with less once the pane is live: half the history rows tmux has, or the
+/// screens without styles. Pending output too large to keep is the start of
+/// an escape sequence the program hasn't finished; the rest of it, arriving
+/// as output, is read past by tmux's rules and never reaches the pane's
+/// parser.
+///
+/// ## Session Changes
+///
+/// When `%session-changed` is received during `command_queue` state, the
+/// viewer resets itself completely: clears all windows/panes, emits an
+/// empty windows action, and restarts the `list_windows` flow for the new
+/// session.
+///
+pub const Viewer = struct {
+    /// Oldest tmux release with every command required by pane hydration.
+    pub const minimum_tmux_version = "3.1";
+
+    /// I/O implementation used for all internal state.
+    io: std.Io,
+
+    /// Allocator used for all internal state.
+    alloc: Allocator,
+
+    options: Options,
+
+    /// Current state of the state machine.
+    state: State,
+
+    /// The current session ID we're attached to.
+    session_id: usize,
+
+    /// The owned name of the current session.
+    session_name: []const u8,
+
+    /// The tmux server version string (e.g., "3.5a"). We capture this
+    /// on startup because it will allow us to change behavior between
+    /// versions as necessary.
+    tmux_version: []const u8,
+
+    /// Commands waiting for their FIFO-correlated response blocks.
+    command_queue: CommandQueue,
+
+    /// Commands at the front of `command_queue` that have been emitted but
+    /// have not received their correlated completion yet.
+    sent_command_count: usize,
+
+    /// The windows in the current session.
+    windows: std.ArrayList(Window),
+
+    /// The panes in the current session, mapped by pane ID.
+    panes: PanesMap,
+
+    /// Kitty image uploads carried from a previous client's panes, by pane
+    /// id, until each pane hydrates and takes its own (`carryKittyImages`).
+    carried_kitty: std.AutoHashMapUnmanaged(usize, kitty_cache.Cache) = .empty,
+
+    /// Incomplete UTF-8 prefixes received before their pane is discovered.
+    untracked_utf8: std.AutoArrayHashMapUnmanaged(usize, Utf8Carry),
+
+    /// The client resize waiting for its reply, and the newest size asked
+    /// for since. One resize at a time keeps each reply bracketing exactly
+    /// one tmux resize.
+    resize_inflight: ?ResizeInflight = null,
+    resize_pending: ?ClientSize = null,
+
+    /// A `hydration_recheck` is queued and hasn't been answered.
+    hydration_recheck_queued: bool = false,
+
+    /// tmux was asked for `upload_pause_after_s` while a pane's kitty upload
+    /// is open (`flowControlForUploads`).
+    pause_after_raised: bool = false,
+
+    /// Local echo prediction for typed keys (see `predict.zig`). The host
+    /// turns it off with the user's setting and feeds the round trip it
+    /// measures; below `predict.prediction_min_rtt_ms` nothing is guessed.
+    prediction_enabled: bool = true,
+    prediction_rtt_ms: u32 = 0,
+
+    /// The arena used for the prior action allocated state. This contains
+    /// the contents for the actions as well as the actions slice itself.
+    action_arena: ArenaAllocator.State,
+
+    /// A single action pre-allocated that we use for single-action
+    /// returns (common). This ensures that we can never get allocation
+    /// errors on single-action returns, especially those such as `.exit`.
+    action_single: [1]Action,
+
+    pub const CommandQueue = CircBuf(QueuedCommand, undefined);
+    pub const PanesMap = std.AutoArrayHashMapUnmanaged(usize, *Pane);
+
+    const ResizeInflight = struct {
+        /// Owns `before` and `after`.
+        arena: ArenaAllocator,
+        before: []const resize.Sample = &.{},
+
+        /// Panes whose output arrived while the resize was in flight. tmux
+        /// sends each pane's output in order and holds a reply only behind
+        /// output queued before it, so one pane's later output can pass the
+        /// reply only while another pane's earlier output is still queued.
+        /// That output also arrives before the reply. With output from at
+        /// most one pane, nothing was reordered around the resize.
+        output_panes: std.AutoArrayHashMapUnmanaged(usize, void) = .empty,
+
+        failed: bool = false,
+
+        /// The panes whose screens the group captures after the after
+        /// sample, in the group's order (see `beginResize`), and the after
+        /// sample's reply, kept until the last capture's.
+        screens: []ScreenCapture = &.{},
+        after: ?[]const u8 = null,
+
+        const ScreenCapture = struct {
+            capture: Command.CaptureScreen,
+
+            /// Null until the capture succeeds.
+            reply: ?[]const u8 = null,
+        };
+
+        fn deinit(self: *ResizeInflight, alloc: Allocator) void {
+            self.output_panes.deinit(alloc);
+            self.arena.deinit();
+        }
+
+        /// The pane's captured screen, if the group captured it.
+        fn screenReply(self: *const ResizeInflight, pane_id: usize) ?[]const u8 {
+            for (self.screens) |screen| {
+                if (screen.capture.id == pane_id) return screen.reply;
+            }
+            return null;
+        }
+
+        /// Whether this capture is the group's last member.
+        fn lastScreen(self: *const ResizeInflight, pane_id: usize) bool {
+            return self.screens.len > 0 and self.screens[self.screens.len - 1].capture.id == pane_id;
+        }
+    };
+
+    pub const ClientSize = struct {
+        columns: size.CellCountInt,
+        rows: size.CellCountInt,
+    };
+
+    pub const Options = struct {
+        /// Byte limit forwarded directly to each newly created pane Terminal's
+        /// local scrollback. Zero disables retained scrollback. This is
+        /// independent of `history_line_limit`, which controls the number of
+        /// remote tmux history rows requested.
+        max_scrollback: usize = 10_000,
+
+        /// Maximum history rows requested when a pane is first discovered.
+        /// Null captures all available history; zero skips the history
+        /// capture. This is independent of Terminal's byte-based scrollback
+        /// storage limit.
+        history_line_limit: ?usize = null,
+
+        /// Initial control-client grid reported before the first topology
+        /// query. Null leaves sizing to tmux.
+        initial_client_size: ?ClientSize = null,
+
+        /// tmux 3.2 or later: pause each new pane before its first
+        /// hydration's captures and continue it after them (see
+        /// `queueHydrationGroup`). Off only for tests that script tmux's
+        /// replies to the unpaused hydration.
+        pause_before_hydration: bool = true,
+    };
+
+    pub const ExitReason = union(enum) {
+        server_exit: []const u8,
+        unsupported_version: []const u8,
+        client_failure,
+    };
+
+    /// What a `pane_changed` action reports about the pane.
+    pub const SubscriptionChange = struct {
+        name: []const u8,
+        value: []const u8,
+    };
+
+    pub const HistoryTruncation = struct {
+        pane_id: usize,
+        /// The rows of history the dropped capture asked for.
+        requested_rows: usize,
+        /// The rows the next capture asks for.
+        kept_rows: usize,
+        /// The size of the dropped reply.
+        dropped_bytes: usize,
+    };
+
+    /// A reply that exceeded the control parser's limit: its start, and its
+    /// size.
+    pub const DroppedReply = struct {
+        head: []const u8,
+        bytes: usize,
+    };
+
+    pub const PaneChange = struct {
+        pane_id: usize,
+
+        /// The pane's program set synchronized output (mode 2026) and hasn't
+        /// reset it, so the pane's renderer draws nothing new. The terminal
+        /// has no clock: a hold whose reset never arrives, because the
+        /// program died mid-frame or tmux dropped the output, lasts until
+        /// the host ends it with `endRenderHold` after a timeout.
+        render_hold: bool,
+
+        /// Counts the holds the pane's output has begun. A hold that ends
+        /// and begins again between two reports, even within one output, is
+        /// a new hold, so a host timing holds starts its timeout again.
+        render_hold_generation: u64,
+    };
+
+    pub const Action = union(enum) {
+        /// Tmux has closed the control mode connection, we should end
+        /// our viewer session in some way.
+        exit: ExitReason,
+
+        /// Send one explicit command group to tmux. Member text is already
+        /// serialized without transport delimiters and is borrowed until the
+        /// next Viewer input. Call `CommandGroup.write` to produce the exact
+        /// tmux wire form when using Viewer without ControlClient.
+        command: CommandGroup,
+
+        /// Windows changed. This may add, remove or change windows. The
+        /// caller is responsible for diffing the new window list against
+        /// the prior one. Remember that for a given Viewer, window IDs
+        /// are guaranteed to be stable. Additionally, tmux (as of Dec 2025)
+        /// never reuses window IDs within a server process lifetime.
+        windows: []const Window,
+
+        /// A pane's canonical terminal became live or received live output.
+        /// The pane exists in `Viewer.panes` and is already updated when this
+        /// action is emitted.
+        pane_changed: PaneChange,
+
+        /// A format this client subscribed to with `refresh-client -B` has
+        /// a new value. Both slices are borrowed until the next Viewer input.
+        subscription_changed: SubscriptionChange,
+
+        /// A pane's history capture was too large to keep, so the pane is
+        /// captured again with fewer rows once it's live: the rows above
+        /// those are lost.
+        history_truncated: HistoryTruncation,
+
+        pub fn format(self: Action, writer: *std.Io.Writer) !void {
+            const T = Action;
+            const info = @typeInfo(T).@"union";
+
+            try writer.writeAll(@typeName(T));
+            if (info.tag_type) |TagType| {
+                try writer.writeAll("{ .");
+                try writer.writeAll(@tagName(@as(TagType, self)));
+                try writer.writeAll(" = ");
+
+                inline for (info.fields) |u_field| {
+                    if (self == @field(TagType, u_field.name)) {
+                        const value = @field(self, u_field.name);
+                        switch (u_field.type) {
+                            // Window embeds ArenaAllocator.State; dumping
+                            // `{any}` walks freed/poisoned arena nodes.
+                            []const Window => try writer.print("[{d} windows]", .{value.len}),
+                            else => try writer.print("{any}", .{value}),
+                        }
+                    }
+                }
+
+                try writer.writeAll(" }");
+            }
+        }
+    };
+
+    pub const CommandGroup = struct {
+        members: []const []const u8,
+
+        /// Serialize one tmux command line: members joined by ` ; ` and one
+        /// trailing newline. Member text itself never contains CR or LF.
+        pub fn write(
+            self: CommandGroup,
+            writer: *std.Io.Writer,
+        ) std.Io.Writer.Error!void {
+            assert(self.members.len > 0);
+            for (self.members, 0..) |member, i| {
+                assert(member.len > 0);
+                assert(std.mem.indexOfAny(u8, member, "\r\n") == null);
+                if (i != 0) try writer.writeAll(" ; ");
+                try writer.writeAll(member);
+            }
+            try writer.writeByte('\n');
+        }
+    };
+
+    pub const CommandCompletion = union(enum) {
+        success: []const u8,
+
+        /// Tmux ran the command and returned `%error`.
+        failure,
+
+        /// Tmux didn't run the command: an earlier member of its group
+        /// failed.
+        skipped,
+
+        /// Tmux ran the command, but its reply exceeded the control parser's
+        /// limit and was dropped, save its start.
+        too_large: DroppedReply,
+    };
+
+    pub const Input = union(enum) {
+        /// The implicit control-mode attach command completed successfully.
+        handshake_ok,
+
+        /// Completion of exactly one previously emitted command member.
+        command_complete: CommandCompletion,
+
+        /// Raw tmux input. This is retained as a thin adapter for callers
+        /// using Viewer directly; ControlClient uses the canonical inputs.
+        tmux: control.Notification,
+    };
+
+    pub const Window = struct {
+        id: usize,
+        name: []const u8,
+        width: usize,
+        height: usize,
+        is_zoomed: bool,
+        is_active: bool,
+        active_pane_id: usize,
+        layout_arena: ArenaAllocator.State,
+        layout: Layout,
+        visible_layout: Layout,
+
+        pub fn deinit(self: *Window, alloc: Allocator) void {
+            if (self.name.len > 0) alloc.free(self.name);
+            self.layout_arena.promote(alloc).deinit();
+        }
+    };
+
+    pub const Pane = struct {
+        terminal_owner: *SharedTerminal,
+        stream: TerminalStream,
+        current_command: []const u8 = "",
+        current_path: []const u8 = "",
+        phase: Phase = .initial_hydrating,
+        active_screen: ScreenSet.Key = .primary,
+        has_history: bool = false,
+        cursor: ?CursorPosition = null,
+        saved_primary_cursor: ?CursorPosition = null,
+        utf8_carry: Utf8Carry = .{},
+        passthrough: passthrough.Unwrapper = .{},
+        /// Recaptures that came while a passthrough was open, which the
+        /// pending capture has to carry on, for diagnostics.
+        recaptures_inside_passthrough: u32 = 0,
+        /// The pane's kitty image uploads, sent to its terminal again after a
+        /// hydration erases them (`kitty_cache`).
+        kitty: kitty_cache.Cache = .{},
+        /// The unwrapped bytes of the passthrough open now, for `kitty`; none
+        /// past `passthrough_capture_limit`.
+        passthrough_bytes: std.ArrayList(u8) = .empty,
+        passthrough_overflowed: bool = false,
+
+        /// The rest of an escape sequence whose pending capture was too
+        /// large to keep. The program's output is read past it before the
+        /// pane's parser gets any.
+        pending_remainder: ?PendingRemainder = null,
+
+        /// Output that arrived after tmux paused this pane for a recapture.
+        /// It postdates the snapshot and is applied after it.
+        replay: std.ArrayList(u8) = .empty,
+
+        /// tmux paused this pane's output with `%pause` because the client
+        /// fell behind the `pause-after` age, and hasn't continued it yet.
+        /// Separate from a recapture's own pause, which `phase` tracks.
+        flow_paused: bool = false,
+
+        /// Whether output while `.refreshing` is kept for replay (a paused
+        /// recapture) or already covered by the snapshot (tmux 3.1, which
+        /// can't pause a pane).
+        replay_output: bool = false,
+
+        /// The replies of a recapture. The pane stays shown while it's
+        /// recaptured, so they're applied together when the last arrives.
+        snapshot: Snapshot = .{},
+
+        /// `Terminal.region_rows_scrolled_out` when the mirror last matched
+        /// tmux. A later scroll of a region below the top row put rows into
+        /// tmux's history but not the mirror's, so rows pulled back by a
+        /// resize would differ.
+        region_rows_baseline: u64 = 0,
+
+        /// The pane's window isn't shown and the mirror no longer matches
+        /// tmux. It's recaptured when its window becomes active.
+        stale: bool = false,
+
+        /// Resized while the alternate screen was active. tmux keeps the
+        /// normal screen at its old size until the program leaves the
+        /// alternate screen, so the pane is recaptured then.
+        primary_stale: bool = false,
+
+        /// Stale only because a resize or a layout change resized it: its
+        /// own history still holds, so its recapture can take the screens
+        /// first and tmux's history after. Any other cause clears it.
+        resize_stale: bool = false,
+
+        /// The recapture in progress takes only the screens and keeps the
+        /// pane's own history.
+        recapture_screen_first: bool = false,
+
+        /// A capture of tmux's history alone, without a pause, follows a
+        /// screen-first recapture to replace the pane's own history.
+        history_refill_pending: bool = false,
+
+        /// Rows of tmux's normal screen in the last snapshot taken while the
+        /// alternate screen was active: the height tmux keeps it at until
+        /// the program leaves.
+        saved_primary_rows: usize = 0,
+
+        /// tmux's history rows in the pane's latest state reply.
+        history_size: usize = 0,
+
+        /// History rows captured in place of `Options.history_line_limit`,
+        /// fewer than a capture whose reply was too large to keep.
+        history_line_limit: ?usize = null,
+
+        /// The last styled screen capture's reply was too large to keep, so
+        /// the next capture is plain.
+        plain_screens: bool = false,
+
+        /// The pane's size in tmux's latest layout. A live mirror of another
+        /// size was resized by something other than a resize this Viewer
+        /// sent, and can't follow it exactly.
+        layout_cols: size.CellCountInt = 0,
+        layout_rows: size.CellCountInt = 0,
+
+        /// See `PaneChange.render_hold_generation`.
+        render_hold_generation: u64 = 0,
+
+        /// Kitty graphics replies the pane's terminal produced, waiting to
+        /// be sent back to the pane as input. See `takeReplies`.
+        replies: std.ArrayList(u8) = .empty,
+
+        /// Guesses at the echo of keys typed into the pane, checked against
+        /// its live output. What it shows is published to the terminal
+        /// owner's `prediction` for the renderer, under the terminal lock.
+        predictor: predict.Predictor,
+
+        /// Times tmux refused one of this pane's own first-hydration
+        /// captures. A pane it refuses has closed and isn't listed again, so
+        /// one it lists after refusing it twice is a real failure. A capture
+        /// tmux skipped after refusing another pane says nothing about this
+        /// one and isn't counted.
+        hydration_refusals: u2 = 0,
+
+        /// tmux refused or skipped one of this pane's first-hydration
+        /// captures, and the pane waits for tmux to list the session's panes.
+        awaiting_recheck: bool = false,
+
+        /// tmux 3.2 or later: a first hydration asked tmux to pause this
+        /// pane and waits for the reply. Its captures are sent once every
+        /// pane paused with it has replied.
+        hydration_pausing: bool = false,
+
+        /// tmux paused this pane for its first hydration, which waits for
+        /// the other panes' pauses before its captures are sent.
+        hydration_paused: bool = false,
+
+        pub const Phase = enum {
+            initial_hydrating,
+
+            /// Waiting for tmux to pause this pane's output before a
+            /// recapture. Output until then is covered by the snapshot.
+            refresh_pausing,
+
+            refreshing,
+            live,
+        };
+
+        const CursorPosition = struct {
+            x: size.CellCountInt,
+            y: size.CellCountInt,
+
+            /// tmux reports a cursor waiting to wrap at the right edge one
+            /// column past the last; Ghostty keeps it on the last column.
+            pending_wrap: bool = false,
+        };
+
+        const Snapshot = struct {
+            parts: std.EnumArray(Part, ?[]u8) = .initFill(null),
+
+            const Part = enum { state, history, saved_visible, visible };
+
+            fn keep(
+                self: *Snapshot,
+                alloc: Allocator,
+                part: Part,
+                content: []const u8,
+            ) Allocator.Error!void {
+                const copy = try alloc.dupe(u8, content);
+                if (self.parts.get(part)) |old| alloc.free(old);
+                self.parts.set(part, copy);
+            }
+
+            fn deinit(self: *Snapshot, alloc: Allocator) void {
+                for (&self.parts.values) |*part| {
+                    if (part.*) |content| alloc.free(content);
+                    part.* = null;
+                }
+            }
+        };
+
+        fn restoreCursor(screen: *Screen, position: ?CursorPosition) void {
+            const pos = position orelse return;
+            if (pos.x >= screen.pages.cols or pos.y >= screen.pages.rows) return;
+            screen.cursorAbsolute(pos.x, pos.y);
+            screen.cursor.pending_wrap = pos.pending_wrap;
+        }
+
+        fn init(
+            io: std.Io,
+            alloc: Allocator,
+            terminal_opts: Terminal.Options,
+        ) Allocator.Error!*Pane {
+            const self = try alloc.create(Pane);
+            errdefer alloc.destroy(self);
+
+            const terminal_owner = try SharedTerminal.init(io, alloc, terminal_opts);
+            errdefer terminal_owner.release();
+
+            self.* = .{
+                .terminal_owner = terminal_owner,
+                .stream = terminalStream(&terminal_owner.terminal),
+                .predictor = .init(alloc),
+            };
+            return self;
+        }
+
+        /// A stream over the pane's terminal that counts the holds its output
+        /// begins. Whether a hold is on comes from the terminal's mode: the
+        /// mirror's resizes and recaptures end holds without telling the
+        /// stream.
+        fn terminalStream(terminal: *Terminal) TerminalStream {
+            var stream = terminal.vtStream();
+            stream.handler.effects.render_hold = &renderHold;
+            stream.handler.effects.write_pty = &writePty;
+            return stream;
+        }
+
+        /// The most reply bytes a pane keeps before they are sent.
+        const max_replies = 64 * 1024;
+
+        /// Keep the terminal's kitty graphics replies (APC `ESC _ G`) for
+        /// the pane's program, which queries support and waits for them.
+        /// Other replies are dropped: tmux answers DA, DSR and size queries
+        /// itself, and a second answer would corrupt the program's input.
+        fn writePty(handler: *TerminalStream.Handler, data: []const u8) void {
+            if (!std.mem.startsWith(u8, data, "\x1b_G")) return;
+            const stream: *TerminalStream = @fieldParentPtr("handler", handler);
+            const pane: *Pane = @fieldParentPtr("stream", stream);
+            if (pane.replies.items.len + data.len > max_replies) {
+                log.warn("dropping kitty graphics reply, too many pending", .{});
+                return;
+            }
+            pane.replies.appendSlice(handler.terminal.gpa(), data) catch {
+                log.warn("dropping kitty graphics reply, out of memory", .{});
+            };
+        }
+
+        fn renderHold(handler: *TerminalStream.Handler, held: bool) void {
+            if (!held) return;
+            const stream: *TerminalStream = @fieldParentPtr("handler", handler);
+            const pane: *Pane = @fieldParentPtr("stream", stream);
+            pane.render_hold_generation +%= 1;
+        }
+
+        /// Feed the program's output to the pane's parser, past the rest of
+        /// a dropped pending sequence. The caller holds the pane's terminal
+        /// lock.
+        fn nextOutput(self: *Pane, data: []const u8) void {
+            const remainder = if (self.pending_remainder) |*r| r else return self.parse(data);
+            const rest = for (data, 0..) |c, i| switch (remainder.next(c)) {
+                .skip => {},
+                .execute => self.stream.nextSlice(data[i..][0..1]),
+                .end => break data[i + 1 ..],
+                .escape => break data[i..],
+            } else return;
+            self.pending_remainder = null;
+            self.parse(rest);
+        }
+
+        /// Parse the program's output with tmux passthrough unwrapped.
+        fn parse(self: *Pane, data: []const u8) void {
+            self.passthrough.feedEnds(data, self, emitParsed, passthroughEnded);
+        }
+
+        fn emitParsed(self: *Pane, bytes: []const u8) void {
+            if (self.passthrough.isInside() and !self.passthrough_overflowed) {
+                if (self.passthrough_bytes.items.len + bytes.len > passthrough_capture_limit) {
+                    self.passthrough_overflowed = true;
+                } else {
+                    self.passthrough_bytes.appendSlice(self.terminal_owner.terminal.gpa(), bytes) catch {
+                        self.passthrough_overflowed = true;
+                    };
+                }
+            }
+            self.stream.nextSlice(bytes);
+        }
+
+        /// A passthrough ended: a kitty command in it is kept for `kitty`.
+        fn passthroughEnded(self: *Pane) void {
+            defer {
+                self.passthrough_bytes.clearRetainingCapacity();
+                self.passthrough_overflowed = false;
+            }
+            if (self.passthrough_overflowed) return;
+            const command = self.passthrough_bytes.items;
+            if (!std.mem.startsWith(u8, command, "\x1b_G")) return;
+            self.kitty.note(self.terminal_owner.terminal.gpa(), command) catch |err| {
+                log.warn("kitty upload not kept for replay error={}", .{err});
+            };
+        }
+
+        /// The most of one passthrough kept for `kitty`; a kitty chunk is
+        /// 4 KiB of base64 at most.
+        const passthrough_capture_limit = 1024 * 1024;
+
+        /// Sends the kept kitty uploads to the terminal again, after a
+        /// hydration erased its images. The caller holds the terminal's lock.
+        fn replayKittyLocked(self: *Pane) void {
+            self.kitty.replay(self, sendParsed);
+        }
+
+        fn sendParsed(self: *Pane, bytes: []const u8) void {
+            self.stream.nextSlice(bytes);
+        }
+
+        /// Check the guesses against the pane's terminal after output and
+        /// publish what is left. The caller holds the pane's terminal lock.
+        fn confirmPredictionLocked(self: *Pane) void {
+            const t = &self.terminal_owner.terminal;
+            const screen = t.screens.active;
+            self.predictor.confirm(.{
+                .alternate_screen = t.screens.active_key == .alternate,
+                .cursor_row = screen.cursor.y,
+                .cursor_col = screen.cursor.x,
+                .cellAt = &cellAt,
+                .ctx = screen,
+            });
+            _ = self.terminal_owner.prediction.publish(&self.predictor);
+        }
+
+        /// Forget every guess, as after a recapture replaced the screen.
+        /// The caller holds the pane's terminal lock.
+        fn resetPredictionLocked(self: *Pane) void {
+            self.predictor.reset();
+            _ = self.terminal_owner.prediction.clear();
+        }
+
+        fn cellAt(ctx: *const anyopaque, row: u16, col: u16) u21 {
+            const screen: *const Screen = @ptrCast(@alignCast(ctx));
+            const cell = screen.pages.getCell(.{ .active = .{
+                .x = col,
+                .y = row,
+            } }) orelse return 0;
+            return cell.cell.codepoint();
+        }
+
+        /// The pane's report for a `pane_changed` action. The caller holds
+        /// the pane's terminal lock.
+        fn changeLocked(self: *const Pane, pane_id: usize) PaneChange {
+            return .{
+                .pane_id = pane_id,
+                .render_hold = self.terminal_owner.terminal.modes.get(.synchronized_output),
+                .render_hold_generation = self.render_hold_generation,
+            };
+        }
+
+        fn change(self: *const Pane, pane_id: usize) PaneChange {
+            const owner = self.terminal_owner;
+            owner.mutex.lockUncancelable(owner.terminal.io());
+            defer owner.mutex.unlock(owner.terminal.io());
+            return self.changeLocked(pane_id);
+        }
+
+        /// End the pane's render hold, as a terminal's process runtime does
+        /// when its timeout expires. Ending no hold changes nothing.
+        pub fn endRenderHold(self: *Pane) void {
+            const owner = self.terminal_owner;
+            owner.mutex.lockUncancelable(owner.terminal.io());
+            defer owner.mutex.unlock(owner.terminal.io());
+            owner.terminal.modes.set(.synchronized_output, false);
+        }
+
+        /// Hand the pending replies to `sink` and forget them. They go to
+        /// the pane as input, the way a terminal answers its program.
+        pub fn takeReplies(self: *Pane, sink: anytype) !void {
+            if (self.replies.items.len == 0) return;
+            defer self.replies.clearRetainingCapacity();
+            try sink.paneReplies(self.replies.items);
+        }
+
+        /// Retain the pane's canonical terminal for use beyond this Pane's
+        /// lifetime. The caller must release the returned owner.
+        pub fn retainTerminal(self: *const Pane) *SharedTerminal {
+            return self.terminal_owner.retain();
+        }
+
+        pub fn deinit(self: *Pane, alloc: Allocator) void {
+            if (self.current_command.len > 0) alloc.free(self.current_command);
+            if (self.current_path.len > 0) alloc.free(self.current_path);
+            self.replay.deinit(alloc);
+            self.snapshot.deinit(alloc);
+            self.kitty.deinit(self.terminal_owner.terminal.gpa());
+            self.passthrough_bytes.deinit(self.terminal_owner.terminal.gpa());
+            self.replies.deinit(self.terminal_owner.terminal.gpa());
+            self.stream.deinit();
+            self.predictor.deinit();
+            self.terminal_owner.release();
+            alloc.destroy(self);
+        }
+    };
+
+    /// The result of `expirePredictions`.
+    pub const PredictionTick = struct {
+        /// A pane's drawn guesses changed and it should be redrawn.
+        changed: bool,
+        /// Guesses remain, so expiry should run again.
+        pending: bool,
+    };
+
+    pub fn setPredictionRtt(self: *Viewer, rtt_ms: u32) void {
+        self.prediction_rtt_ms = rtt_ms;
+    }
+
+    /// Turn prediction on or off. Off clears every pane's guesses.
+    pub fn setPredictionEnabled(self: *Viewer, enabled: bool) void {
+        self.prediction_enabled = enabled;
+        if (enabled) return;
+        for (self.panes.values()) |pane| {
+            const owner = pane.terminal_owner;
+            owner.mutex.lockUncancelable(owner.terminal.io());
+            defer owner.mutex.unlock(owner.terminal.io());
+            pane.resetPredictionLocked();
+        }
+    }
+
+    /// Bytes the user typed into `pane_id`, about to be sent, at `now_ms`
+    /// on a monotonic clock. Returns whether the pane's drawn guesses
+    /// changed. A payload holding more than one key, such as a paste or a
+    /// bracketed paste, is not guessed and starts a new epoch.
+    pub fn typedInput(
+        self: *Viewer,
+        pane_id: usize,
+        bytes: []const u8,
+        now_ms: u64,
+    ) bool {
+        const key = predictionKey(bytes) orelse return false;
+        return self.typedKey(pane_id, key, now_ms);
+    }
+
+    /// Text pasted into `pane_id`. It is never guessed, and the screen
+    /// after it is unknown, so it starts a new epoch.
+    pub fn pastedInput(self: *Viewer, pane_id: usize, now_ms: u64) bool {
+        return self.typedKey(pane_id, .other, now_ms);
+    }
+
+    fn typedKey(
+        self: *Viewer,
+        pane_id: usize,
+        key: predict.Key,
+        now_ms: u64,
+    ) bool {
+        if (!self.prediction_enabled) return false;
+        const pane = self.panes.get(pane_id) orelse return false;
+        if (pane.phase != .live) return false;
+
+        const owner = pane.terminal_owner;
+        owner.mutex.lockUncancelable(owner.terminal.io());
+        defer owner.mutex.unlock(owner.terminal.io());
+        const t = &owner.terminal;
+        const screen = t.screens.active;
+        pane.predictor.setRtt(self.prediction_rtt_ms);
+        _ = pane.predictor.typed(key, .{
+            .alternate_screen = t.screens.active_key == .alternate,
+            .cursor_row = screen.cursor.y,
+            .cursor_col = screen.cursor.x,
+            .cols = t.cols,
+        }, now_ms);
+        return owner.prediction.publish(&pane.predictor);
+    }
+
+    /// Expire guesses whose echo is overdue. Run it on a timer while
+    /// guesses are pending, even with no output: a prompt that does not
+    /// echo (a password) never confirms them.
+    pub fn expirePredictions(self: *Viewer, now_ms: u64) PredictionTick {
+        var tick: PredictionTick = .{ .changed = false, .pending = false };
+        for (self.panes.values()) |pane| {
+            const owner = pane.terminal_owner;
+            owner.mutex.lockUncancelable(owner.terminal.io());
+            defer owner.mutex.unlock(owner.terminal.io());
+            pane.predictor.expire(now_ms);
+            if (owner.prediction.publish(&pane.predictor)) tick.changed = true;
+            if (pane.predictor.items.items.len > 0) tick.pending = true;
+        }
+        return tick;
+    }
+
+    /// Initialize a new viewer.
+    ///
+    /// The given allocator is used for all internal state. You must
+    /// call deinit when you're done with the viewer to free it.
+    pub fn init(
+        io: std.Io,
+        alloc: Allocator,
+        options: Options,
+    ) Allocator.Error!Viewer {
+        // Create our initial command queue
+        var command_queue: CommandQueue = try .init(alloc, COMMAND_QUEUE_INITIAL);
+        errdefer command_queue.deinit(alloc);
+
+        return .{
+            .io = io,
+            .alloc = alloc,
+            .options = options,
+            .state = .startup_block,
+            // The default value here is meaningless. We don't get started
+            // until we receive a session-changed notification which will
+            // set this to a real value.
+            .session_id = 0,
+            .session_name = "",
+            .tmux_version = "",
+            .command_queue = command_queue,
+            .sent_command_count = 0,
+            .windows = .empty,
+            .panes = .empty,
+            .untracked_utf8 = .empty,
+            .action_arena = .{},
+            .action_single = undefined,
+        };
+    }
+
+    pub fn deinit(self: *Viewer) void {
+        {
+            var it = self.carried_kitty.valueIterator();
+            while (it.next()) |cache| cache.deinit(self.alloc);
+            self.carried_kitty.deinit(self.alloc);
+        }
+        {
+            for (self.windows.items) |*window| window.deinit(self.alloc);
+            self.windows.deinit(self.alloc);
+        }
+        {
+            var it = self.command_queue.iterator(.forward);
+            while (it.next()) |queued| queued.command.deinit(self.alloc);
+            self.command_queue.deinit(self.alloc);
+        }
+        {
+            var it = self.panes.iterator();
+            while (it.next()) |kv| kv.value_ptr.*.deinit(self.alloc);
+            self.panes.deinit(self.alloc);
+        }
+        self.untracked_utf8.deinit(self.alloc);
+        if (self.resize_inflight) |*inflight| inflight.deinit(self.alloc);
+        if (self.session_name.len > 0) {
+            self.alloc.free(self.session_name);
+        }
+        if (self.tmux_version.len > 0) {
+            self.alloc.free(self.tmux_version);
+        }
+        self.action_arena.promote(self.alloc).deinit();
+    }
+
+    pub const RefreshOptions = struct {
+        /// Take the pane's screens first, keeping its own history, and
+        /// tmux's history after without holding the pane: for a pane whose
+        /// history still holds, as one a pane switch resized.
+        screen_first: bool = false,
+    };
+
+    /// Rehydrate one live pane into its existing terminal. The caller owns
+    /// tmux presentation policy and must enqueue any selection or layout
+    /// command before this call. `submitter.submitPaneRefresh` is invoked
+    /// synchronously after the pane enters the hydration barrier and must
+    /// atomically enqueue the supplied semicolon-dependent command group.
+    /// All access to Viewer and the submitter must be caller-serialized.
+    pub fn refreshPaneWith(
+        self: *Viewer,
+        pane_id: usize,
+        opts: RefreshOptions,
+        submitter: anytype,
+    ) !void {
+        // Not ready or unknown, the submit says which.
+        const pane = self.panes.get(pane_id) orelse return self.refreshPaneSubmit(pane_id, submitter);
+        if (self.state != .command_queue or pane.phase != .live) return self.refreshPaneSubmit(pane_id, submitter);
+        const prior = pane.recapture_screen_first;
+        pane.recapture_screen_first = opts.screen_first and screenFirstEligible(pane);
+        self.refreshPaneSubmit(pane_id, submitter) catch |err| {
+            pane.recapture_screen_first = prior;
+            return err;
+        };
+    }
+
+    pub fn refreshPane(
+        self: *Viewer,
+        pane_id: usize,
+        submitter: anytype,
+    ) !void {
+        return self.refreshPaneWith(pane_id, .{}, submitter);
+    }
+
+    fn refreshPaneSubmit(
+        self: *Viewer,
+        pane_id: usize,
+        submitter: anytype,
+    ) !void {
+        if (self.state != .command_queue) return error.NotReady;
+        const pane = self.panes.get(pane_id) orelse return error.PaneUnknown;
+        if (pane.phase != .live) return error.NotReady;
+
+        // A recapture pauses the pane's output, which would void the
+        // ordering a client resize relies on.
+        if (self.resize_inflight != null) return error.NotReady;
+
+        // ControlClient submits every Viewer group synchronously. Refusing a
+        // refresh while a group is not yet submitted preserves one FIFO cut
+        // between Viewer semantics and Channel framing.
+        if (self.sent_command_count != self.command_queue.len()) {
+            return error.NotReady;
+        }
+
+        var command_storage: [recapture_command_capacity]Command = undefined;
+        const commands = self.recaptureCommands(pane_id, pane, &command_storage);
+
+        // The formatted members live only through the synchronous submit.
+        // The arena is independent of the action arena because refresh is
+        // also valid from a host action callback.
+        var arena = ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        var members: [recapture_command_capacity][]const u8 = undefined;
+        for (commands, 0..) |command, i| {
+            var builder: std.Io.Writer.Allocating = .init(arena.allocator());
+            command.formatCommand(&builder.writer) catch
+                return error.OutOfMemory;
+            members[i] = builder.writer.buffered();
+        }
+
+        // Reserve Viewer storage before changing the observable phase. The
+        // Channel submit reserves all of its storage before mutation, so an
+        // enqueue failure can restore the pane without a half-queued group.
+        try self.command_queue.ensureUnusedCapacity(self.alloc, commands.len);
+        const prior = pane.*;
+        self.beginRecapture(pane);
+        submitter.submitPaneRefresh(members[0..commands.len]) catch |err| {
+            pane.phase = prior.phase;
+            pane.utf8_carry = prior.utf8_carry;
+            pane.stale = prior.stale;
+            pane.resize_stale = prior.resize_stale;
+            pane.history_refill_pending = prior.history_refill_pending;
+            return err;
+        };
+
+        for (commands, 0..) |command, i| {
+            self.command_queue.appendAssumeCapacity(.{
+                .command = command,
+                .group_end = i + 1 == commands.len,
+                .refresh_pane_id = pane_id,
+            });
+        }
+        self.sent_command_count += commands.len;
+    }
+
+    /// Resize the control client. When the reply arrives, tmux's resize of
+    /// every pane is applied to its mirror with tmux's own row rules. While
+    /// a resize or a recapture is in flight only the newest size is kept, and
+    /// it's sent once they finish. `submitter.submitClientResize` must
+    /// synchronously enqueue the supplied command group.
+    pub fn setClientSize(
+        self: *Viewer,
+        client_size: ClientSize,
+        submitter: anytype,
+    ) !void {
+        if (client_size.columns == 0 or client_size.rows == 0) return error.InvalidInput;
+        switch (self.state) {
+            .defunct => return error.NotReady,
+
+            // Sent with the startup commands.
+            .startup_block, .startup_session => {
+                self.resize_pending = client_size;
+                return;
+            },
+
+            .command_queue => {},
+        }
+        if (self.resize_inflight != null or self.recaptureInFlight()) {
+            self.resize_pending = client_size;
+            return;
+        }
+        if (self.sent_command_count != self.command_queue.len()) {
+            return error.NotReady;
+        }
+
+        var inflight = try self.beginResize();
+        errdefer inflight.deinit(self.alloc);
+        const count = resize_samples_len + inflight.screens.len;
+        var arena = ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const members = try arena.allocator().alloc([]const u8, count);
+        for (members, 0..) |*member, i| {
+            var builder: std.Io.Writer.Allocating = .init(arena.allocator());
+            resizeCommand(client_size, inflight.screens, i).formatCommand(&builder.writer) catch
+                return error.OutOfMemory;
+            member.* = builder.writer.buffered();
+        }
+
+        try self.command_queue.ensureUnusedCapacity(self.alloc, count);
+        try submitter.submitClientResize(members);
+        self.appendResize(client_size, inflight);
+        self.sent_command_count += count;
+        self.resize_pending = null;
+    }
+
+    /// The samples and the resize between them.
+    const resize_samples_len = 3;
+
+    /// Member `index` of a client resize: every pane sampled before and
+    /// after it, then the screens the resize captures. In the same command
+    /// line each is tmux's screen at the after sample, and a capture that
+    /// fails can't make tmux skip the sample.
+    fn resizeCommand(
+        client_size: ClientSize,
+        screens: []const ResizeInflight.ScreenCapture,
+        index: usize,
+    ) Command {
+        return switch (index) {
+            0 => .resize_sample_before,
+            1 => .{ .resize_client = client_size },
+            2 => .resize_sample_after,
+            else => .{ .resize_screen = screens[index - resize_samples_len].capture },
+        };
+    }
+
+    /// A client resize about to be sent. It captures the screen of the
+    /// current window's pane that tmux narrows to its layout cell and widens
+    /// again, which rows can't follow. A hidden window's pane is recaptured
+    /// when its window is shown instead: a hidden pane that prints during a
+    /// resize can't use its screen, and drawing it delays the shown window.
+    fn beginResize(self: *const Viewer) Allocator.Error!ResizeInflight {
+        var inflight: ResizeInflight = .{ .arena = .init(self.alloc) };
+        errdefer inflight.deinit(self.alloc);
+        const window = for (self.windows.items) |*window| {
+            if (window.is_active) break window;
+        } else return inflight;
+        const pane_id = self.detouredPane(window) orelse return inflight;
+
+        inflight.screens = try inflight.arena.allocator().alloc(ResizeInflight.ScreenCapture, 1);
+        inflight.screens[0] = .{ .capture = .{
+            .id = pane_id,
+            .styled = !self.panes.get(pane_id).?.plain_screens,
+        } };
+        return inflight;
+    }
+
+    /// Queue a client resize, with room for its commands reserved.
+    fn appendResize(self: *Viewer, client_size: ClientSize, inflight: ResizeInflight) void {
+        const count = resize_samples_len + inflight.screens.len;
+        for (0..count) |i| self.command_queue.appendAssumeCapacity(.{
+            .command = resizeCommand(client_size, inflight.screens, i),
+            .group_end = i + 1 == count,
+        });
+        self.resize_inflight = inflight;
+    }
+
+    /// The window's live zoomed pane, if its layout cell's width isn't the
+    /// window's: every client resize narrows it to the cell and widens it
+    /// again.
+    fn detouredPane(self: *const Viewer, window: *const Window) ?usize {
+        if (!window.is_zoomed) return null;
+        const pane_id = switch (window.visible_layout.content) {
+            .pane => |id| id,
+            .horizontal, .vertical => return null,
+        };
+        const cell = resize.findCell(window.layout, pane_id) orelse return null;
+        if (cell.cols == window.visible_layout.width) return null;
+        const pane = self.panes.get(pane_id) orelse return null;
+        if (pane.phase != .live or pane.stale) return null;
+        return pane_id;
+    }
+
+    /// Queue a client resize from inside an input. It's emitted with that
+    /// input's other commands.
+    fn queueResize(self: *Viewer, client_size: ClientSize) Allocator.Error!void {
+        var inflight = try self.beginResize();
+        errdefer inflight.deinit(self.alloc);
+        try self.command_queue.ensureUnusedCapacity(self.alloc, resize_samples_len + inflight.screens.len);
+        self.appendResize(client_size, inflight);
+    }
+
+    fn flushPendingResize(self: *Viewer) Allocator.Error!void {
+        if (self.resize_inflight != null or self.recaptureInFlight()) return;
+        const pending = self.resize_pending orelse return;
+        self.resize_pending = null;
+        try self.queueResize(pending);
+    }
+
+    fn recaptureInFlight(self: *const Viewer) bool {
+        for (self.panes.values()) |pane| switch (pane.phase) {
+            .refresh_pausing, .refreshing => return true,
+            .initial_hydrating, .live => {},
+        };
+        return false;
+    }
+
+    /// A refresh state query, the hydration captures and a continue.
+    const recapture_command_capacity = hydration_command_capacity + 2;
+
+    /// Output tmux held at least this long is too far behind to replay: the
+    /// shown pane is recaptured instead, and the held bytes are dropped.
+    const snapshot_age_ms: u64 = 1500;
+
+    /// How far behind tmux lets a pane's output fall before it pauses the
+    /// pane (`pause-after`), dropping what it held. 10 s: a kitty picture of
+    /// a megabyte over a slow link can fall more than a couple of seconds
+    /// behind.
+    const pause_after_s: u16 = 10;
+
+    /// The `pause-after` age while a pane's kitty upload is open: tmux drops
+    /// a paused pane's output, and the rest of the picture with it, which no
+    /// recapture brings back. 300 s is as far as tmux lets a client fall
+    /// behind with no `pause-after` before it ends the client.
+    const upload_pause_after_s: u16 = 300;
+
+    /// Asks tmux for the `pause-after` age that suits the panes' uploads
+    /// when it changes: `upload_pause_after_s` while any pane's is open,
+    /// `pause_after_s` once none is. True when it queued the command.
+    fn flowControlForUploads(self: *Viewer) Allocator.Error!bool {
+        if (!self.isAtLeastTmux32()) return false;
+        var open = false;
+        for (self.panes.values()) |pane| {
+            if (pane.kitty.upload_open) open = true;
+        }
+        if (open == self.pause_after_raised) return false;
+        try self.queueCommands(&.{.{ .flow_control = if (open) upload_pause_after_s else pause_after_s }});
+        self.pause_after_raised = open;
+        return true;
+    }
+
+    /// Whether the pane's kitty upload is open, so the output carrying the
+    /// rest of it is applied however old it is.
+    fn uploadOpen(self: *const Viewer, pane_id: usize) bool {
+        const pane = self.panes.get(pane_id) orelse return false;
+        return pane.kitty.upload_open;
+    }
+
+    /// The commands that start a recapture: a pause, whose reply sends the
+    /// snapshot, or on tmux 3.1, which can't pause a pane, the snapshot
+    /// itself.
+    fn recaptureCommands(
+        self: *const Viewer,
+        pane_id: usize,
+        pane: *const Pane,
+        storage: *[recapture_command_capacity]Command,
+    ) []const Command {
+        if (self.supportsPanePause()) {
+            storage[0] = .{ .pane_pause = pane_id };
+            return storage[0..1];
+        }
+        storage[0] = .{ .pane_refresh_state = pane_id };
+        const hydration = self.paneHydrationCommands(pane_id, pane, storage[1..]);
+        return storage[0 .. hydration.len + 1];
+    }
+
+    fn beginRecapture(self: *const Viewer, pane: *Pane) void {
+        pane.phase = if (self.supportsPanePause()) .refresh_pausing else .refreshing;
+        pane.replay_output = false;
+        pane.replay.clearRetainingCapacity();
+        pane.snapshot.deinit(self.alloc);
+        pane.utf8_carry.clear();
+        pane.stale = false;
+        pane.resize_stale = false;
+        // A refill still in flight answers for history this recapture
+        // replaces; its reply is dropped.
+        pane.history_refill_pending = false;
+    }
+
+    /// Whether the pane's own history can stand while its screens are
+    /// recaptured: it's on the normal screen and has history to keep.
+    fn screenFirstEligible(pane: *Pane) bool {
+        if (pane.active_screen != .primary or pane.primary_stale) return false;
+        const owner = pane.terminal_owner;
+        owner.mutex.lockUncancelable(owner.terminal.io());
+        defer owner.mutex.unlock(owner.terminal.io());
+        const t = &owner.terminal;
+        if (t.screens.active_key != .primary) return false;
+        return historyRowCount(t.screens.active) > 0;
+    }
+
+    fn historyRowCount(screen: *const Screen) usize {
+        const br = screen.pages.getBottomRight(.history) orelse return 0;
+        const pt = screen.pages.pointFromPin(.screen, br) orelse return 0;
+        return @as(usize, pt.screen.y) + 1;
+    }
+
+    fn queueRecapture(self: *Viewer, pane_id: usize, pane: *Pane) Allocator.Error!void {
+        pane.recapture_screen_first = pane.resize_stale and screenFirstEligible(pane);
+        var storage: [recapture_command_capacity]Command = undefined;
+        const commands = self.recaptureCommands(pane_id, pane, &storage);
+        try self.command_queue.ensureUnusedCapacity(self.alloc, commands.len);
+        self.beginRecapture(pane);
+        for (commands, 0..) |command, i| {
+            self.command_queue.appendAssumeCapacity(.{
+                .command = command,
+                .group_end = i + 1 == commands.len,
+                .refresh_pane_id = pane_id,
+            });
+        }
+    }
+
+    /// tmux paused the pane. Nothing it sends for the pane from now on is in
+    /// the snapshot, so it's kept and applied after it.
+    fn receivedPanePaused(self: *Viewer, pane_id: usize) Allocator.Error!void {
+        const pane = self.panes.get(pane_id) orelse return self.hydratePausedPanes();
+        if (pane.phase == .initial_hydrating and pane.hydration_pausing) {
+            pane.hydration_pausing = false;
+            pane.hydration_paused = true;
+            pane.replay_output = true;
+            pane.replay.clearRetainingCapacity();
+            return self.hydratePausedPanes();
+        }
+        if (pane.phase != .refresh_pausing) return;
+
+        var storage: [recapture_command_capacity]Command = undefined;
+        storage[0] = .{ .pane_refresh_state = pane_id };
+        const hydration = self.paneHydrationCommands(pane_id, pane, storage[1..]);
+        storage[hydration.len + 1] = .{ .pane_continue = pane_id };
+        const commands = storage[0 .. hydration.len + 2];
+
+        try self.command_queue.ensureUnusedCapacity(self.alloc, commands.len);
+        pane.phase = .refreshing;
+        pane.replay_output = true;
+        for (commands, 0..) |command, i| {
+            self.command_queue.appendAssumeCapacity(.{
+                .command = command,
+                .group_end = i + 1 == commands.len,
+                .refresh_pane_id = pane_id,
+            });
+        }
+    }
+
+    /// `refresh-client -A` exists from tmux 3.2.
+    fn supportsPanePause(self: *const Viewer) bool {
+        return self.isAtLeastTmux32();
+    }
+
+    /// From tmux 3.2 the command an `if-shell` runs is answered in a block
+    /// of its own that is marked as the client's, after the `if-shell`'s.
+    /// Before that the block is marked as the server's, which no command
+    /// waits for.
+    pub fn answersCommandsIfShellRuns(self: *const Viewer) bool {
+        return self.isAtLeastTmux32();
+    }
+
+    fn isAtLeastTmux32(self: *const Viewer) bool {
+        const version = parseTmuxVersion(self.tmux_version) orelse return false;
+        return version.major > 3 or (version.major == 3 and version.minor >= 2);
+    }
+
+    /// Refresh the lightweight metadata for every pane in one known window.
+    /// This does not enter a pane hydration barrier or capture terminal
+    /// contents. The caller must synchronously enqueue the supplied command so
+    /// Viewer and transport response ordering remain identical.
+    pub fn refreshWindowPaneMetadata(
+        self: *Viewer,
+        window_id: usize,
+        submitter: anytype,
+    ) !void {
+        if (self.state != .command_queue) return error.NotReady;
+        for (self.windows.items) |window| {
+            if (window.id == window_id) break;
+        } else return error.WindowUnknown;
+
+        const command: Command = .{ .pane_metadata = window_id };
+        var builder: std.Io.Writer.Allocating = .init(self.alloc);
+        defer builder.deinit();
+        command.formatCommand(&builder.writer) catch
+            return error.OutOfMemory;
+
+        try self.command_queue.ensureUnusedCapacity(self.alloc, 1);
+        try submitter.submitPaneMetadataRefresh(builder.writer.buffered());
+        self.command_queue.appendAssumeCapacity(.{
+            .command = command,
+            .group_end = true,
+        });
+        self.sent_command_count += 1;
+    }
+
+    /// Send in an input event (such as a tmux protocol notification,
+    /// keyboard input for a pane, etc.) and process it. The returned
+    /// list is a set of actions to take as a result of the input prior
+    /// to the next input. This list may be empty.
+    pub fn next(self: *Viewer, input: Input) []const Action {
+        // Developer note: this function must never return an error. If
+        // an error occurs we must go into a defunct state or some other
+        // state to gracefully handle it.
+        return switch (input) {
+            .handshake_ok => self.nextHandshakeOk(),
+            .command_complete => |completion| self.nextCommandCompletion(completion),
+            .tmux => self.nextTmux(input.tmux),
+        };
+    }
+
+    fn nextHandshakeOk(self: *Viewer) []const Action {
+        return switch (self.state) {
+            .startup_block => handshake: {
+                self.state = .startup_session;
+                break :handshake &.{};
+            },
+            .defunct => &.{},
+            .startup_session, .command_queue => self.defunct(),
+        };
+    }
+
+    fn nextTmux(
+        self: *Viewer,
+        n: control.Notification,
+    ) []const Action {
+        return switch (self.state) {
+            .defunct => defunct: {
+                log.info("received notification in defunct state, ignoring", .{});
+                break :defunct &.{};
+            },
+
+            .startup_block => self.nextStartupBlock(n),
+            .startup_session => self.nextStartupSession(n),
+            .command_queue => switch (n) {
+                .block_end => |block| if (block.meta.isClient())
+                    self.nextCommandCompletion(.{ .success = block.data })
+                else
+                    &.{},
+                .block_err => |block| if (block.meta.isClient())
+                    self.nextDirectCommandError()
+                else
+                    &.{},
+                .block_overflow => |block| if (!block.meta.isClient())
+                    &.{}
+                else if (block.is_error)
+                    self.nextDirectCommandError()
+                else
+                    self.nextCommandCompletion(.{ .too_large = .{ .head = block.head, .bytes = block.bytes } }),
+                else => self.nextCommandNotification(n),
+            },
+        };
+    }
+
+    fn nextStartupBlock(
+        self: *Viewer,
+        n: control.Notification,
+    ) []const Action {
+        assert(self.state == .startup_block);
+
+        switch (n) {
+            // This is only sent by the DCS parser when we first get
+            // DCS 1000p, it should never reach us here.
+            .enter => unreachable,
+
+            // I don't think this is technically possible (reading the
+            // tmux source code), but if we see an exit we can semantically
+            // handle this without issue.
+            .exit => |detail| return self.defunctWith(.{
+                .server_exit = detail,
+            }),
+
+            // The implicit attach response is always server-originated. A
+            // client block here is unsolicited and must not advance startup.
+            .block_end => |block| return if (block.meta.flags == 0)
+                self.nextHandshakeOk()
+            else
+                self.defunct(),
+            .block_err, .block_overflow => return self.defunct(),
+
+            // I don't like catch-all else branches but startup is such
+            // a special case of looking for very specific things that
+            // are unlikely to expand.
+            else => return &.{},
+        }
+    }
+
+    fn nextStartupSession(
+        self: *Viewer,
+        n: control.Notification,
+    ) []const Action {
+        assert(self.state == .startup_session);
+
+        switch (n) {
+            .enter => unreachable,
+
+            .exit => |detail| return self.defunctWith(.{
+                .server_exit = detail,
+            }),
+
+            .session_changed => |info| {
+                const session_name = self.alloc.dupe(u8, info.name) catch {
+                    log.warn("failed to retain session name, becoming defunct", .{});
+                    return self.defunct();
+                };
+
+                var arena = self.action_arena.promote(self.alloc);
+                defer self.action_arena = arena.state;
+                _ = arena.reset(.free_all);
+
+                const startup_size = self.resize_pending orelse self.options.initial_client_size;
+                self.resize_pending = null;
+                const commands: []const Command = if (startup_size) |client_size|
+                    &.{ .tmux_version, .{ .client_size = client_size }, .list_windows }
+                else
+                    &.{ .tmux_version, .list_windows };
+                const actions = self.enterCommandQueue(
+                    arena.allocator(),
+                    commands,
+                ) catch {
+                    self.alloc.free(session_name);
+                    log.warn("failed to queue command, becoming defunct", .{});
+                    return self.defunct();
+                };
+
+                self.session_id = info.id;
+                self.session_name = session_name;
+                return actions;
+            },
+
+            else => return &.{},
+        }
+    }
+
+    fn nextCommandNotification(
+        self: *Viewer,
+        n: control.Notification,
+    ) []const Action {
+        assert(self.state == .command_queue);
+
+        // If commands are queued between Viewer calls, their current group is
+        // already in flight. Pane output therefore never needs to dispatch a
+        // command and can bypass the action arena entirely. Active topology
+        // notifications likewise update only Viewer-owned window state.
+        var left_alternate: ?PaneChange = null;
+        var shown_stale = false;
+        var snapshot = false;
+        // Output whose kitty upload opened or closed: its change, reported
+        // with the `pause-after` command that queued.
+        var upload_change: ?PaneChange = null;
+        var flow_changed = false;
+        switch (n) {
+            .output, .extended_output => output: {
+                // Output tmux held too long is old news on a shown pane: show
+                // the present screen instead of replaying the backlog. The
+                // snapshot holds these bytes, but the burst's scrolled-out
+                // rows are lost from the history. The rest of an open kitty
+                // upload is applied all the same: the snapshot can't bring
+                // the picture back.
+                if (n == .extended_output) {
+                    const e = n.extended_output;
+                    if (e.age_ms >= snapshot_age_ms and !self.uploadOpen(e.pane_id) and
+                        self.staleIfShownLive(e.pane_id))
+                    {
+                        snapshot = true;
+                        break :output;
+                    }
+                }
+                const out: control.Notification.Output = switch (n) {
+                    .output => |o| o,
+                    .extended_output => |e| .{ .pane_id = e.pane_id, .data = e.data },
+                    else => unreachable,
+                };
+                const result = self.receivedOutput(out) catch |err| {
+                    log.warn(
+                        "failed to process output for pane id={}, becoming defunct: {}",
+                        .{ out.pane_id, err },
+                    );
+                    return self.defunct();
+                };
+                flow_changed = self.flowControlForUploads() catch return self.defunct();
+                const changed = result orelse {
+                    if (!flow_changed) return &.{};
+                    break :output;
+                };
+                if (!changed.recapture) {
+                    if (!flow_changed) return self.singleAction(.{ .pane_changed = changed.change });
+                    upload_change = changed.change;
+                    break :output;
+                }
+                left_alternate = changed.change;
+            },
+            // tmux's pause-after flow control. A recapture's own pause is
+            // answered by its command's reply, not by these.
+            // A paused pane's mirror falls behind tmux: a hidden one stays
+            // paused until it's shown, and a shown one is recaptured now.
+            // tmux dropped the rest of a kitty upload in flight.
+            .pause => |id| {
+                const pane = self.panes.get(id) orelse return &.{};
+                // The pause a first hydration asked for: its captures and
+                // replay cover what tmux dropped, and its continue follows
+                // them. tmux sends it after the command's reply. tmux drops
+                // the rest of an upload in flight at this pause too.
+                if (pane.phase == .initial_hydrating and
+                    (pane.hydration_pausing or pane.replay_output))
+                {
+                    pane.kitty.cut(pane.terminal_owner.terminal.gpa());
+                    return &.{};
+                }
+                pane.flow_paused = true;
+                pane.kitty.cut(pane.terminal_owner.terminal.gpa());
+                flow_changed = self.flowControlForUploads() catch return self.defunct();
+                if (self.fellBehind(id)) {
+                    snapshot = true;
+                } else if (!flow_changed) return &.{};
+            },
+            .@"continue" => |id| {
+                if (self.panes.get(id)) |pane| pane.flow_paused = false;
+                return &.{};
+            },
+            // A line of the pane's output was too long for the parser and
+            // was dropped, so its mirror has fallen behind tmux, as after a
+            // pause: a shown pane is recaptured now and a hidden one when
+            // it's shown. A recapture already in flight covers it.
+            .output_overflow => |overflow| {
+                if (!self.fellBehind(overflow.pane_id)) return &.{};
+                snapshot = true;
+            },
+            .window_pane_changed => |info| return if (self.windowPaneChanged(
+                info.window_id,
+                info.pane_id,
+            ))
+                self.singleAction(.{ .windows = self.windows.items })
+            else
+                &.{},
+            .session_window_changed => |info| {
+                if (!self.sessionWindowChanged(info.session_id, info.window_id)) return &.{};
+                if (!self.hasStaleShownPane()) {
+                    return self.singleAction(.{ .windows = self.windows.items });
+                }
+                shown_stale = true;
+            },
+            // Only the host subscribes, so the change is the host's to read.
+            .subscription_changed => |info| return self.singleAction(.{
+                .subscription_changed = .{ .name = info.name, .value = info.value },
+            }),
+            .window_renamed => |info| {
+                const changed = self.windowRenamed(info.id, info.name) catch {
+                    log.warn("failed to retain window name, becoming defunct", .{});
+                    return self.defunct();
+                };
+                return if (changed)
+                    self.singleAction(.{ .windows = self.windows.items })
+                else
+                    &.{};
+            },
+            else => {},
+        }
+
+        // Clear our prior arena so it is ready to be used for any
+        // actions immediately.
+        {
+            var arena = self.action_arena.promote(self.alloc);
+            _ = arena.reset(.free_all);
+            self.action_arena = arena.state;
+        }
+
+        // Setup our empty actions list that commands can populate.
+        var actions: std.ArrayList(Action) = .empty;
+
+        // A pane left the alternate screen after a resize, a window with
+        // out-of-date panes became visible, or a shown pane fell behind:
+        // recapture them.
+        if (left_alternate != null or shown_stale or snapshot or flow_changed) {
+            const action: ?Action = if (left_alternate orelse upload_change) |change|
+                .{ .pane_changed = change }
+            else if (shown_stale)
+                .{ .windows = self.windows.items }
+            else
+                null;
+            if (action) |a| {
+                var arena = self.action_arena.promote(self.alloc);
+                defer self.action_arena = arena.state;
+                actions.append(arena.allocator(), a) catch return self.defunct();
+            }
+            if (left_alternate != null or shown_stale or snapshot) {
+                self.recaptureStaleShownPanes() catch return self.defunct();
+            }
+            self.appendQueuedCommandActions(&actions) catch return self.defunct();
+            return actions.items;
+        }
+
+        switch (n) {
+            .enter => unreachable,
+            .exit => |detail| return self.defunctWith(.{
+                .server_exit = detail,
+            }),
+
+            .block_end, .block_err, .block_overflow => unreachable,
+
+            .output,
+            .extended_output,
+            .pause,
+            .@"continue",
+            .output_overflow,
+            .window_pane_changed,
+            .session_window_changed,
+            .subscription_changed,
+            .window_renamed,
+            => unreachable,
+
+            // Session changed means we switched to a different tmux session.
+            // We need to reset our state and start fresh with list-windows.
+            // This completely replaces the viewer, so treat it like a fresh start.
+            .session_changed => |info| {
+                // Supported tmux releases queue this notification after the
+                // response blocks of every command that preceded the session
+                // switch. Replacing Viewer with outstanding semantic commands
+                // would silently destroy FIFO correlation, so fail closed if
+                // a future server violates that ordering.
+                if (self.sent_command_count != 0 or !self.command_queue.empty()) {
+                    log.warn(
+                        "session changed with pending commands, becoming defunct sent={} queued={}",
+                        .{ self.sent_command_count, self.command_queue.len() },
+                    );
+                    return self.defunct();
+                }
+                self.sessionChanged(
+                    &actions,
+                    info.id,
+                    info.name,
+                ) catch {
+                    log.warn("failed to handle session change, becoming defunct", .{});
+                    return self.defunct();
+                };
+            },
+
+            // Layout changed of a single window.
+            .layout_change => |info| self.layoutChanged(
+                &actions,
+                info.window_id,
+                info.layout,
+                info.visible_layout,
+            ) catch {
+                // Note: in the future, we can probably handle a failure
+                // here with a fallback to remove this one window, list
+                // windows again, and try again.
+                log.warn("failed to handle layout change, becoming defunct", .{});
+                return self.defunct();
+            },
+
+            // A window was added to this session.
+            .window_add => |info| self.windowAdd(info.id) catch {
+                log.warn("failed to handle window add, becoming defunct", .{});
+                return self.defunct();
+            },
+
+            // A window closed (tmux(1)). tmux 3.8 also sends this for
+            // move-window, where the window still exists, and for a window
+            // still linked into another session, so the window list is asked
+            // again rather than the window removed outright.
+            .window_close => |info| self.windowAdd(info.id) catch {
+                log.warn("failed to handle window close, becoming defunct", .{});
+                return self.defunct();
+            },
+
+            // This session no longer links the window. Removing known state
+            // is local and idempotent because duplicate notifications are
+            // normal tmux behavior.
+            .unlinked_window_close => |info| self.unlinkedWindowClosed(
+                &actions,
+                info.id,
+            ) catch {
+                log.warn("failed to remove unlinked window, becoming defunct", .{});
+                return self.defunct();
+            },
+
+            // We ignore this one. It means a session was created or
+            // destroyed. If it was our own session we will get an exit
+            // notification very soon. If it is another session we don't
+            // care.
+            .sessions_changed => {},
+
+            // This window is not linked to our current session.
+            .unlinked_window_renamed => {},
+
+            // This is for other clients, which we don't do anything about.
+            // For us, we'll get `exit` or `session_changed`, respectively.
+            .client_detached,
+            .client_session_changed,
+            => {},
+        }
+
+        if (self.state == .command_queue) {
+            self.appendQueuedCommandActions(&actions) catch return self.defunct();
+        }
+
+        return actions.items;
+    }
+
+    fn windowPaneChanged(
+        self: *Viewer,
+        window_id: usize,
+        pane_id: usize,
+    ) bool {
+        for (self.windows.items) |*window| {
+            if (window.id != window_id) continue;
+            if (window.active_pane_id == pane_id) return false;
+            window.active_pane_id = pane_id;
+            return true;
+        }
+        return false;
+    }
+
+    fn sessionWindowChanged(
+        self: *Viewer,
+        session_id: usize,
+        window_id: usize,
+    ) bool {
+        if (session_id != self.session_id) return false;
+
+        for (self.windows.items) |window| {
+            if (window.id == window_id) break;
+        } else return false;
+
+        var changed = false;
+        for (self.windows.items) |*window| {
+            const is_active = window.id == window_id;
+            if (window.is_active == is_active) continue;
+            window.is_active = is_active;
+            changed = true;
+        }
+        return changed;
+    }
+
+    fn windowRenamed(
+        self: *Viewer,
+        window_id: usize,
+        name: []const u8,
+    ) Allocator.Error!bool {
+        for (self.windows.items) |*window| {
+            if (window.id != window_id) continue;
+            if (std.mem.eql(u8, window.name, name)) return false;
+
+            const retained: []const u8 = if (name.len == 0)
+                ""
+            else
+                try self.alloc.dupe(u8, name);
+            if (window.name.len > 0) self.alloc.free(window.name);
+            window.name = retained;
+            return true;
+        }
+        return false;
+    }
+
+    fn nextCommandCompletion(
+        self: *Viewer,
+        completion: CommandCompletion,
+    ) []const Action {
+        if (self.state == .defunct) return &.{};
+        if (self.state != .command_queue) return self.defunct();
+
+        self.resetActionArena();
+        var actions: std.ArrayList(Action) = .empty;
+        const exit_reason = self.receivedCommandCompletion(
+            &actions,
+            completion,
+        ) catch |err| {
+            log.warn("failed to process command completion, becoming defunct: {}", .{err});
+            return self.defunct();
+        };
+        if (exit_reason) |reason| return self.defunctWith(reason);
+        self.appendQueuedCommandActions(&actions) catch return self.defunct();
+        return actions.items;
+    }
+
+    /// Raw tmux emits only one `%error` block for a failed command group.
+    /// Consume the failed member, then the remaining members of that same
+    /// group as skipped. The canonical ControlClient path receives those as
+    /// separate correlated completion events from Channel instead.
+    fn nextDirectCommandError(self: *Viewer) []const Action {
+        if (self.sent_command_count == 0 or self.command_queue.empty()) {
+            log.warn("unexpected client error block, becoming defunct", .{});
+            return self.defunct();
+        }
+
+        self.resetActionArena();
+        var actions: std.ArrayList(Action) = .empty;
+        var terminal_failure = false;
+        var completion: CommandCompletion = .failure;
+        while (true) {
+            const ends_group = self.command_queue.first().?.group_end;
+            _ = self.receivedCommandCompletion(&actions, completion) catch |err| switch (err) {
+                error.CommandFailed, error.HydrationFailed => terminal_failure = true,
+                else => {
+                    log.warn("failed to process command error, becoming defunct: {}", .{err});
+                    return self.defunct();
+                },
+            };
+            if (ends_group) break;
+            completion = .skipped;
+        }
+
+        if (terminal_failure) return self.defunct();
+        self.appendQueuedCommandActions(&actions) catch return self.defunct();
+        return actions.items;
+    }
+
+    fn resetActionArena(self: *Viewer) void {
+        var arena = self.action_arena.promote(self.alloc);
+        _ = arena.reset(.free_all);
+        self.action_arena = arena.state;
+    }
+
+    /// When the layout changes for a single window, a pane may be added
+    /// or removed that we've never seen, in addition to the layout itself
+    /// physically changing.
+    ///
+    /// To handle this, its similar to list-windows except we expect the
+    /// window to already exist. We update the layout, do the initLayout
+    /// call for any diffs, setup commands to capture any new panes,
+    /// prune any removed panes.
+    fn layoutChanged(
+        self: *Viewer,
+        actions: *std.ArrayList(Action),
+        window_id: usize,
+        layout_str: []const u8,
+        visible_layout_str: []const u8,
+    ) !void {
+        // Find the window this layout change is for.
+        const window: *Window = window: for (self.windows.items) |*w| {
+            if (w.id == window_id) break :window w;
+        } else {
+            log.info("layout change for unknown window id={}", .{window_id});
+            return;
+        };
+        try self.setWindowLayout(window, layout_str, visible_layout_str);
+
+        // Reset our arena so we can build up actions.
+        var arena = self.action_arena.promote(self.alloc);
+        defer self.action_arena = arena.state;
+        const arena_alloc = arena.allocator();
+
+        // Our initial action is to definitely let the caller know that
+        // some windows changed.
+        try actions.append(arena_alloc, .{ .windows = self.windows.items });
+
+        // Sync up our panes
+        try self.syncLayouts(self.windows.items, .{ .windows = &.{window_id} });
+        try self.afterTopologyChange();
+    }
+
+    /// Replace a window's layout, parsing both topology and canonical visible
+    /// geometry from the same pair of layout strings.
+    fn setWindowLayout(
+        self: *Viewer,
+        window: *Window,
+        layout_str: []const u8,
+        visible_layout_str: []const u8,
+    ) !void {
+        var arena = window.layout_arena.promote(self.alloc);
+        defer window.layout_arena = arena.state;
+        _ = arena.reset(.retain_capacity);
+        const layout = Layout.parseWithChecksum(
+            arena.allocator(),
+            layout_str,
+        ) catch |err| {
+            log.info(
+                "failed to parse window layout id={} layout={s}",
+                .{ window.id, layout_str },
+            );
+            return err;
+        };
+        const is_zoomed = !std.mem.eql(u8, layout_str, visible_layout_str);
+        const visible_layout = if (is_zoomed)
+            Layout.parseWithChecksum(
+                arena.allocator(),
+                visible_layout_str,
+            ) catch |err| {
+                log.info(
+                    "failed to parse visible window layout id={} layout={s}",
+                    .{ window.id, visible_layout_str },
+                );
+                return err;
+            }
+        else
+            layout;
+        const active_pane_id = if (is_zoomed) switch (visible_layout.content) {
+            .pane => |id| id,
+            .horizontal, .vertical => return error.InvalidVisibleLayout,
+        } else window.active_pane_id;
+        window.width = layout.width;
+        window.height = layout.height;
+        window.is_zoomed = is_zoomed;
+        window.active_pane_id = active_pane_id;
+        window.layout = layout;
+        window.visible_layout = visible_layout;
+    }
+
+    /// When a window is added to the session, or one closes, we need to
+    /// refresh our window list to get the windows as they are now.
+    fn windowAdd(
+        self: *Viewer,
+        window_id: usize,
+    ) !void {
+        _ = window_id; // We refresh all windows via list-windows
+
+        // Queue list-windows to get the updated window list
+        try self.queueCommands(&.{.list_windows});
+    }
+
+    fn unlinkedWindowClosed(
+        self: *Viewer,
+        actions: *std.ArrayList(Action),
+        window_id: usize,
+    ) !void {
+        const index = for (self.windows.items, 0..) |window, i| {
+            if (window.id == window_id) break i;
+        } else return;
+
+        var arena = self.action_arena.promote(self.alloc);
+        defer self.action_arena = arena.state;
+        try actions.ensureUnusedCapacity(arena.allocator(), 1);
+
+        var removed = self.windows.orderedRemove(index);
+        errdefer self.windows.insertAssumeCapacity(index, removed);
+        try self.syncLayouts(self.windows.items, .{ .windows = &.{} });
+
+        removed.deinit(self.alloc);
+        actions.appendAssumeCapacity(.{ .windows = self.windows.items });
+        try self.afterTopologyChange();
+    }
+
+    /// The windows whose layouts tmux just sent. Only their panes take their
+    /// layout's size: tmux notifies a window's layout after every reply it
+    /// is sending, so another window's stored layout can be older than its
+    /// panes' sizes from a pane-state reply or a resize sample.
+    const FreshLayouts = union(enum) {
+        all,
+        windows: []const usize,
+
+        fn contains(self: FreshLayouts, window_id: usize) bool {
+            return switch (self) {
+                .all => true,
+                .windows => |ids| std.mem.indexOfScalar(usize, ids, window_id) != null,
+            };
+        }
+    };
+
+    fn syncLayouts(
+        self: *Viewer,
+        windows: []const Window,
+        fresh: FreshLayouts,
+    ) !void {
+        // Go through the window layout and setup all our panes. We move
+        // this into a new panes map so that we can easily prune our old
+        // list.
+        var panes: PanesMap = .empty;
+        errdefer {
+            // Clear out all the new panes.
+            var panes_it = panes.iterator();
+            while (panes_it.next()) |kv| {
+                if (!self.panes.contains(kv.key_ptr.*)) {
+                    kv.value_ptr.*.deinit(self.alloc);
+                }
+            }
+            panes.deinit(self.alloc);
+        }
+        for (windows) |window| {
+            var visible_found = false;
+            const visible_pane: ?PaneGeometry = if (window.is_zoomed) switch (window.visible_layout.content) {
+                .pane => |id| .{
+                    .id = id,
+                    .width = window.visible_layout.width,
+                    .height = window.visible_layout.height,
+                },
+                .horizontal, .vertical => return error.InvalidVisibleLayout,
+            } else null;
+
+            try initLayout(
+                self.io,
+                self.alloc,
+                &self.panes,
+                &panes,
+                window.layout,
+                self.options.max_scrollback,
+                fresh.contains(window.id),
+                visible_pane,
+                &visible_found,
+            );
+            if (visible_pane != null and !visible_found) {
+                return error.InvalidVisibleLayout;
+            }
+        }
+
+        // Build up the list of removed panes.
+        var removed: std.ArrayList(usize) = removed: {
+            var removed: std.ArrayList(usize) = .empty;
+            errdefer removed.deinit(self.alloc);
+            var panes_it = self.panes.iterator();
+            while (panes_it.next()) |kv| {
+                if (panes.contains(kv.key_ptr.*)) continue;
+                try removed.append(self.alloc, kv.key_ptr.*);
+            }
+
+            break :removed removed;
+        };
+        defer removed.deinit(self.alloc);
+
+        // Ensure we can add the windows
+        try self.windows.ensureTotalCapacity(self.alloc, windows.len);
+
+        // Hydrate all newly discovered panes in one explicit command group.
+        var added: std.ArrayList(usize) = .empty;
+        defer added.deinit(self.alloc);
+        {
+            var panes_it = panes.iterator();
+            while (panes_it.next()) |kv| {
+                if (!self.panes.contains(kv.key_ptr.*)) try added.append(self.alloc, kv.key_ptr.*);
+            }
+        }
+        shownPanesFirst(windows, added.items);
+        try self.queueHydrationGroup(&panes, added.items);
+
+        // Transfer only the bounded UTF-8 suffixes that belong to newly
+        // discovered panes in this topology snapshot.
+        {
+            var panes_it = panes.iterator();
+            while (panes_it.next()) |kv| {
+                if (self.panes.contains(kv.key_ptr.*)) continue;
+                if (self.untracked_utf8.fetchSwapRemove(kv.key_ptr.*)) |entry| {
+                    kv.value_ptr.*.utf8_carry = entry.value;
+                }
+            }
+        }
+
+        // No more errors after this point. We're about to replace all
+        // our owned state with our temporary state, and our errdefers
+        // above will double-free if there is an error.
+        errdefer comptime unreachable;
+
+        // Replace our window list if it changed. We assume it didn't
+        // change if our pointer is pointing to the same data.
+        if (windows.ptr != self.windows.items.ptr) {
+            for (self.windows.items) |*window| window.deinit(self.alloc);
+            self.windows.clearRetainingCapacity();
+            self.windows.appendSliceAssumeCapacity(windows);
+        }
+
+        // Replace our panes
+        {
+            // First remove our old panes
+            for (removed.items) |id| if (self.panes.fetchSwapRemove(
+                id,
+            )) |entry_const| {
+                entry_const.value.deinit(self.alloc);
+            };
+            // We can now deinit self.panes because the existing
+            // entries are preserved.
+            self.panes.deinit(self.alloc);
+            self.panes = panes;
+        }
+    }
+
+    /// Orders `pane_ids` for hydration: the current window's active pane,
+    /// the pane shown first at an attach, then that window's other panes,
+    /// then the rest, each keeping tmux's order. tmux answers a group's
+    /// captures in turn, so in tmux's order the shown pane waited behind every
+    /// pane listed before it.
+    fn shownPanesFirst(windows: []const Window, pane_ids: []usize) void {
+        const shown: ?*const Window = for (windows) |*window| {
+            if (window.is_active) break window;
+        } else null;
+        const window = shown orelse return;
+        const Rank = struct {
+            window: *const Window,
+
+            fn of(self: @This(), id: usize) u2 {
+                if (id == self.window.active_pane_id) return 0;
+                if (layoutContains(self.window.layout, id)) return 1;
+                return 2;
+            }
+
+            fn lessThan(self: @This(), a: usize, b: usize) bool {
+                return self.of(a) < self.of(b);
+            }
+        };
+        // Stable, so panes of the same rank keep tmux's order.
+        std.sort.insertion(usize, pane_ids, Rank{ .window = window }, Rank.lessThan);
+    }
+
+    /// Live mirrors whose size differs from tmux's layout were resized by
+    /// something other than a resize this Viewer sent. Their geometry
+    /// follows the layout and their contents are recaptured.
+    fn reconcileGeometry(self: *Viewer) Terminal.ResizeError!void {
+        if (self.resize_inflight != null) return;
+        for (self.panes.values()) |pane| {
+            if (pane.phase != .live or pane.layout_cols == 0) continue;
+            const owner = pane.terminal_owner;
+            owner.mutex.lockUncancelable(owner.terminal.io());
+            defer owner.mutex.unlock(owner.terminal.io());
+            const t = &owner.terminal;
+            if (t.cols == pane.layout_cols and t.rows == pane.layout_rows) continue;
+            try t.resize(self.alloc, .{ .cols = pane.layout_cols, .rows = pane.layout_rows, .cell_size_px = keptCellSize(t) });
+            pane.resize_stale = !pane.stale or pane.resize_stale;
+            pane.stale = true;
+            if (t.screens.active_key == .alternate) pane.primary_stale = true;
+        }
+    }
+
+    fn recaptureStaleShownPanes(self: *Viewer) Allocator.Error!void {
+        if (self.resize_inflight != null) return;
+        var it = self.panes.iterator();
+        while (it.next()) |kv| {
+            const pane = kv.value_ptr.*;
+            if (!pane.stale or pane.phase != .live) continue;
+            if (!self.paneShown(kv.key_ptr.*)) continue;
+            if (pane.flow_paused) {
+                // tmux sends nothing for the pane until it's continued.
+                try self.command_queue.ensureUnusedCapacity(self.alloc, 1);
+                self.command_queue.appendAssumeCapacity(.{
+                    .command = .{ .pane_continue = kv.key_ptr.* },
+                    .group_end = true,
+                    .refresh_pane_id = kv.key_ptr.*,
+                });
+                pane.flow_paused = false;
+            }
+            try self.queueRecapture(kv.key_ptr.*, pane);
+        }
+    }
+
+    /// Marks a live pane in the current window stale so the next
+    /// `recaptureStaleShownPanes` recaptures it. False when it can't be
+    /// recaptured now: it's hidden, already recapturing, or a resize is in
+    /// flight.
+    /// The pane's mirror fell behind tmux (a pause, or a dropped output
+    /// line). True when it's shown and live, to be recaptured now. A hidden
+    /// pane is marked stale and recaptured when it's shown; a pane in its
+    /// initial hydration too, as that ends with no continue and the pane is
+    /// recaptured once it's live. A recapture already in flight covers it.
+    fn fellBehind(self: *Viewer, pane_id: usize) bool {
+        const pane = self.panes.get(pane_id) orelse return false;
+        switch (pane.phase) {
+            .live => {},
+            .initial_hydrating => {
+                pane.resize_stale = false;
+                pane.stale = true;
+                return false;
+            },
+            else => return false,
+        }
+        if (!self.staleIfShownLive(pane_id)) {
+            pane.resize_stale = false;
+            pane.stale = true;
+            return false;
+        }
+        return true;
+    }
+
+    fn staleIfShownLive(self: *Viewer, pane_id: usize) bool {
+        if (self.resize_inflight != null) return false;
+        const pane = self.panes.get(pane_id) orelse return false;
+        if (pane.phase != .live or !self.paneShown(pane_id)) return false;
+        pane.resize_stale = false;
+        pane.stale = true;
+        return true;
+    }
+
+    fn hasStaleShownPane(self: *const Viewer) bool {
+        var it = self.panes.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.*.stale and self.paneShown(kv.key_ptr.*)) return true;
+        }
+        return false;
+    }
+
+    /// Whether the pane is on screen: in the session's current window and,
+    /// when that window is zoomed, its zoomed pane. A hidden pane goes stale
+    /// and is recaptured when it's shown, not with the one shown now.
+    fn paneShown(self: *const Viewer, pane_id: usize) bool {
+        for (self.windows.items) |window| {
+            if (window.is_active) return layoutContains(window.visible_layout, pane_id);
+        }
+        return false;
+    }
+
+    fn layoutContains(layout: Layout, pane_id: usize) bool {
+        return switch (layout.content) {
+            .pane => |id| id == pane_id,
+            .horizontal, .vertical => |children| for (children) |child| {
+                if (layoutContains(child, pane_id)) break true;
+            } else false,
+        };
+    }
+
+    fn afterTopologyChange(self: *Viewer) !void {
+        try self.reconcileGeometry();
+        try self.recaptureStaleShownPanes();
+
+        // A removed pane may have been the recapture a pending resize waited
+        // for.
+        try self.flushPendingResize();
+    }
+
+    fn parseResizeSamples(
+        alloc: Allocator,
+        content: []const u8,
+    ) ![]const resize.Sample {
+        var samples: std.ArrayList(resize.Sample) = .empty;
+        var it = std.mem.splitScalar(u8, content, '\n');
+        while (it.next()) |line_raw| {
+            const line = std.mem.trimEnd(u8, line_raw, "\r");
+            if (line.len == 0) continue;
+            const data = output.parseFormatStruct(
+                Format.resize_sample.Struct(),
+                line,
+                Format.resize_sample.delim,
+            ) catch |err| {
+                log.info("failed to parse resize sample line: {s}", .{line});
+                return err;
+            };
+            try samples.append(alloc, .{
+                .pane_id = data.pane_id,
+                .width = data.pane_width,
+                .height = data.pane_height,
+                .cursor_x = data.cursor_x,
+                .cursor_y = data.cursor_y,
+                .history = data.history_size,
+                .alternate = data.alternate_on,
+                .layout = try alloc.dupe(u8, data.window_layout),
+                .visible_layout = try alloc.dupe(u8, data.window_visible_layout),
+            });
+        }
+        return samples.items;
+    }
+
+    /// Apply the resize's after sample, with the screens it captured.
+    fn finishResize(
+        self: *Viewer,
+        arena_alloc: Allocator,
+        actions: *std.ArrayList(Action),
+        after_content: ?[]const u8,
+    ) !void {
+        var inflight = self.resize_inflight orelse return;
+        self.resize_inflight = null;
+        defer inflight.deinit(self.alloc);
+
+        if (after_content) |content| if (!inflight.failed) {
+            try self.applyResize(arena_alloc, actions, &inflight, content);
+        };
+        try self.afterTopologyChange();
+    }
+
+    fn applyResize(
+        self: *Viewer,
+        arena_alloc: Allocator,
+        actions: *std.ArrayList(Action),
+        inflight: *const ResizeInflight,
+        content: []const u8,
+    ) !void {
+        const after_samples = try parseResizeSamples(arena_alloc, content);
+
+        // tmux sends each window's %layout-change after this reply. Until
+        // then a window would keep its old layout, and the notification for
+        // another window would size this window's panes back to it.
+        var adopted: std.ArrayList(usize) = .empty;
+        for (self.windows.items) |*window| {
+            const sample = for (after_samples) |sample| {
+                if (sample.layout.len > 0 and layoutContains(window.layout, sample.pane_id)) break sample;
+            } else continue;
+            const visible = if (sample.visible_layout.len > 0) sample.visible_layout else sample.layout;
+            try self.setWindowLayout(window, sample.layout, visible);
+            try adopted.append(arena_alloc, window.id);
+        }
+        if (adopted.items.len > 0) {
+            // A command read together with a split runs before tmux notifies
+            // the split, so the samples can hold a pane this viewer hasn't
+            // seen. Adopting the layouts as a layout change does keeps every
+            // published pane tracked, a new one behind its hydration.
+            try self.syncLayouts(self.windows.items, .{ .windows = adopted.items });
+            try actions.append(arena_alloc, .{ .windows = self.windows.items });
+        }
+
+        const reordered = inflight.output_panes.count() > 1;
+        for (after_samples) |after| {
+            const pane = self.panes.get(after.pane_id) orelse continue;
+            if (pane.phase != .live) continue;
+            const cols = std.math.cast(size.CellCountInt, after.width) orelse
+                return error.InvalidPaneGeometry;
+            const rows = std.math.cast(size.CellCountInt, after.height) orelse
+                return error.InvalidPaneGeometry;
+            if (cols == 0 or rows == 0) return error.InvalidPaneGeometry;
+            pane.layout_cols = cols;
+            pane.layout_rows = rows;
+
+            const before = for (inflight.before) |sample| {
+                if (sample.pane_id == after.pane_id) break sample;
+            } else null;
+            const outcome: PaneResize = if (before) |b|
+                try self.resizePane(
+                    pane,
+                    b,
+                    after,
+                    reordered and inflight.output_panes.contains(after.pane_id),
+                    inflight.screenReply(after.pane_id),
+                )
+            else
+                .mismatch;
+
+            switch (outcome) {
+                .unchanged => {},
+                .applied => try actions.append(arena_alloc, .{
+                    .pane_changed = pane.change(after.pane_id),
+                }),
+                .mismatch => {
+                    // Keep the geometry current; the contents are recaptured
+                    // once the pane is shown.
+                    const owner = pane.terminal_owner;
+                    owner.mutex.lockUncancelable(owner.terminal.io());
+                    defer owner.mutex.unlock(owner.terminal.io());
+                    try owner.terminal.resize(self.alloc, .{ .cols = cols, .rows = rows, .cell_size_px = keptCellSize(&owner.terminal) });
+                    pane.resize_stale = !pane.stale or pane.resize_stale;
+                    pane.stale = true;
+                    try actions.append(arena_alloc, .{
+                        .pane_changed = pane.changeLocked(after.pane_id),
+                    });
+                },
+            }
+        }
+    }
+
+    const PaneResize = enum { unchanged, applied, mismatch };
+
+    /// Repeat tmux's resize of one pane on its mirror. `screen` is the
+    /// pane's screen captured at the after sample, if it was.
+    fn resizePane(
+        self: *Viewer,
+        pane: *Pane,
+        before: resize.Sample,
+        after: resize.Sample,
+        reordered: bool,
+        screen: ?[]const u8,
+    ) !PaneResize {
+        const p = try resize.plan(self.alloc, before, after) orelse {
+            const content = screen orelse return .mismatch;
+            return self.resizeDetour(pane, before, after, reordered, content);
+        };
+        if (p.len == 0) return .unchanged;
+        if (pane.stale or reordered) return .mismatch;
+
+        const owner = pane.terminal_owner;
+        owner.mutex.lockUncancelable(owner.terminal.io());
+        defer owner.mutex.unlock(owner.terminal.io());
+        const t = &owner.terminal;
+
+        // The mirror must be where tmux was when the resize ran.
+        if (t.cols != before.width or t.rows != before.height) return .mismatch;
+        if ((t.screens.active_key == .alternate) != before.alternate) return .mismatch;
+        if (!resize.cursorMatches(t, before.cursor_x, before.cursor_y)) return .mismatch;
+        if (p.pulled() > 0 and t.region_rows_scrolled_out != pane.region_rows_baseline) {
+            return .mismatch;
+        }
+        if (!resize.canApply(t, &p)) return .mismatch;
+
+        if (!try resize.apply(self.alloc, t, &p)) return .mismatch;
+        if (!resize.cursorMatches(t, after.cursor_x, after.cursor_y)) return .mismatch;
+        if (before.alternate) pane.primary_stale = true;
+        return .applied;
+    }
+
+    /// Repeat tmux's detour of a zoomed pane on its mirror: keep the
+    /// mirror's history, moved by the rows tmux moved, and draw tmux's
+    /// screen captured at the after sample.
+    fn resizeDetour(
+        self: *Viewer,
+        pane: *Pane,
+        before: resize.Sample,
+        after: resize.Sample,
+        reordered: bool,
+        screen: []const u8,
+    ) !PaneResize {
+        const d = try resize.detour(self.alloc, before, after) orelse return .mismatch;
+        if (pane.stale or reordered) return .mismatch;
+
+        // tmux may move the cursor even when no row moves, so the after
+        // sample is the only source for it.
+        if (after.cursor_y >= after.height or after.cursor_x > after.width) return .mismatch;
+        const rows: size.CellCountInt = @intCast(after.height);
+
+        const owner = pane.terminal_owner;
+        owner.mutex.lockUncancelable(owner.terminal.io());
+        defer owner.mutex.unlock(owner.terminal.io());
+        const t = &owner.terminal;
+
+        // The mirror must be where tmux was when the resize ran.
+        if (t.cols != before.width or t.rows != before.height) return .mismatch;
+        if ((t.screens.active_key == .alternate) != before.alternate) return .mismatch;
+        if (!resize.cursorMatches(t, before.cursor_x, before.cursor_y)) return .mismatch;
+        if (d.history < 0 and t.region_rows_scrolled_out != pane.region_rows_baseline) {
+            return .mismatch;
+        }
+        if (!resize.canApplyDetour(t, d)) return .mismatch;
+
+        if (!try resize.applyDetour(self.alloc, t, d, rows)) return .mismatch;
+        try hydrateScreen(t, t.screens.active_key, screen);
+
+        const wrap = after.cursor_x == after.width;
+        Pane.restoreCursor(t.screens.active, .{
+            .x = @intCast(if (wrap) after.cursor_x - 1 else after.cursor_x),
+            .y = @intCast(after.cursor_y),
+            .pending_wrap = wrap,
+        });
+        if (before.alternate) pane.primary_stale = true;
+        return .applied;
+    }
+
+    /// When a session changes, we have to basically reset our whole state.
+    /// To do this, we emit an empty windows event (so callers can clear all
+    /// windows), reset ourself, and start all over.
+    fn sessionChanged(
+        self: *Viewer,
+        actions: *std.ArrayList(Action),
+        session_id: usize,
+        session_name: []const u8,
+    ) (Allocator.Error || std.Io.Writer.Error)!void {
+        // Build up a new viewer. Its the easiest way to reset ourselves.
+        var replacement: Viewer = try .init(self.io, self.alloc, self.options);
+        errdefer replacement.deinit();
+
+        replacement.session_name = try replacement.alloc.dupe(
+            u8,
+            session_name,
+        );
+        replacement.session_id = session_id;
+
+        // Our actions must start out empty so we don't mix arenas
+        assert(actions.items.len == 0);
+        errdefer actions.* = .empty;
+
+        // Build actions: empty windows notification + list-windows command
+        var arena = replacement.action_arena.promote(replacement.alloc);
+        const arena_alloc = arena.allocator();
+        try actions.append(arena_alloc, .{ .windows = &.{} });
+
+        // Setup our command queue and put ourselves in the command queue
+        // state.
+        try replacement.queueCommands(&.{.list_windows});
+        replacement.state = .command_queue;
+
+        // Transfer preserved version to replacement
+        replacement.tmux_version = try replacement.alloc.dupe(u8, self.tmux_version);
+
+        // Save arena state back before swap
+        replacement.action_arena = arena.state;
+
+        // Swap our self, no more error handling after this.
+        errdefer comptime unreachable;
+        self.deinit();
+        self.* = replacement;
+
+        assert(self.state == .command_queue);
+    }
+
+    fn receivedCommandCompletion(
+        self: *Viewer,
+        actions: *std.ArrayList(Action),
+        completion: CommandCompletion,
+    ) !?ExitReason {
+        if (self.sent_command_count == 0) return error.UnexpectedCommandCompletion;
+
+        // Get the command we're expecting output for. We need to get the
+        // non-pointer value because we are deleting it from the circular
+        // buffer immediately. This shallow copy is all we need since
+        // all the memory in Command is owned by GPA.
+        const queued = self.command_queue.first() orelse
+            return error.UnexpectedCommandCompletion;
+        const refresh_pane_id = queued.refresh_pane_id;
+        const command: Command = switch (queued.command) {
+            // I truly can't explain this. A simple `ptr.*` copy will cause
+            // our memory to become undefined when deleteOldest is called
+            // below. I logged all the pointers and they don't match so I
+            // don't know how its being set to undefined. But a copy like
+            // this does work.
+            inline else => |v, tag| @unionInit(
+                Command,
+                @tagName(tag),
+                v,
+            ),
+        };
+        self.command_queue.deleteOldest(1);
+        self.sent_command_count -= 1;
+        defer command.deinit(self.alloc);
+
+        const content = switch (completion) {
+            .success => |body| body,
+            .failure, .skipped => return self.receivedCommandFailure(
+                actions,
+                command,
+                refresh_pane_id,
+                completion,
+            ),
+
+            // A capture's reply depends on the pane's contents, so the pane
+            // is captured again with less once it's live.
+            .too_large => |dropped| switch (command) {
+                .pane_history => |capture| {
+                    if (self.panes.get(capture.id)) |pane| {
+                        if (capture.refill) pane.history_refill_pending = false;
+                        const rows = @min(
+                            capture.line_limit orelse pane.history_size,
+                            pane.history_size,
+                        );
+                        pane.history_line_limit = rows / 2;
+                        pane.resize_stale = false;
+                        pane.stale = true;
+
+                        var arena = self.action_arena.promote(self.alloc);
+                        defer self.action_arena = arena.state;
+                        try actions.append(arena.allocator(), .{ .history_truncated = .{
+                            .pane_id = capture.id,
+                            .requested_rows = rows,
+                            .kept_rows = rows / 2,
+                            .dropped_bytes = dropped.bytes,
+                        } });
+                    }
+                    return null;
+                },
+                .pane_saved_visible, .pane_visible => |capture| {
+                    if (!capture.styled) return self.receivedCommandFailure(
+                        actions,
+                        command,
+                        refresh_pane_id,
+                        completion,
+                    );
+                    if (self.panes.get(capture.id)) |pane| {
+                        pane.plain_screens = true;
+                        pane.resize_stale = false;
+                        pane.stale = true;
+                    }
+                    return null;
+                },
+
+                // The start of an escape sequence the program hasn't
+                // finished; its rest arrives as output, and the start the
+                // parser kept tells how it ends. What the sequence does is
+                // lost, and a capture can't restore it, so the pane isn't
+                // captured again: until the program ends the sequence, that
+                // capture would be this one again.
+                .pane_pending => "",
+                else => return self.receivedCommandFailure(
+                    actions,
+                    command,
+                    refresh_pane_id,
+                    completion,
+                ),
+            },
+        };
+
+        // We'll use our arena for the return value here so we can
+        // easily accumulate actions.
+        var arena = self.action_arena.promote(self.alloc);
+        defer self.action_arena = arena.state;
+        const arena_alloc = arena.allocator();
+
+        // Process our command
+        switch (command) {
+            .user => {},
+
+            .pane_state => if (try self.receivedPaneState(null, content)) {
+                try actions.append(arena_alloc, .{ .windows = self.windows.items });
+            },
+
+            .pane_refresh_state => |id| if (try self.receivedPaneState(id, content)) {
+                try actions.append(arena_alloc, .{ .windows = self.windows.items });
+            },
+
+            .pane_metadata => if (try self.receivedPaneMetadata(content)) {
+                try actions.append(arena_alloc, .{ .windows = self.windows.items });
+            },
+
+            .list_windows => try self.receivedListWindows(
+                arena_alloc,
+                actions,
+                content,
+            ),
+
+            .pane_history => |capture| if (capture.refill) {
+                if (try self.receivedHistoryRefill(capture.id, content)) {
+                    try actions.append(arena_alloc, .{ .pane_changed = self.panes.get(capture.id).?.change(capture.id) });
+                }
+                try self.recaptureStaleShownPanes();
+            } else try self.receivedPaneHistory(capture.id, content),
+
+            .pane_saved_visible => |capture| try self.receivedPaneSavedVisible(capture.id, content),
+
+            .pane_visible => |capture| {
+                try self.receivedPaneVisible(capture.id, content);
+
+                // The screen may fit with its styles by the next capture.
+                if (!capture.styled) if (self.panes.get(capture.id)) |pane| {
+                    pane.plain_screens = false;
+                };
+            },
+
+            .pane_pending => |id| {
+                const reply: PendingReply = switch (completion) {
+                    .too_large => |dropped| droppedPendingReply(dropped.head),
+                    else => .{ .captured = content },
+                };
+                if (try self.receivedPanePending(id, reply)) {
+                    try actions.append(arena_alloc, .{ .pane_changed = self.panes.get(id).?.change(id) });
+                    try self.recaptureStaleShownPanes();
+                    try self.flushPendingResize();
+                }
+            },
+
+            .pane_pause => |id| try self.receivedPanePaused(id),
+
+            .pane_continue => {},
+
+            .hydration_recheck => try self.receivedHydrationRecheck(content),
+
+            .tmux_version => {
+                if (try self.receivedTmuxVersion(content)) |reason| return reason;
+
+                // Ask tmux to pause a pane whose output the client is
+                // `pause_after_s` behind, rather than buffering it for a link
+                // that can't keep up. `refresh-client -f` exists from tmux 3.2.
+                if (self.isAtLeastTmux32()) {
+                    try self.queueCommands(&.{.{ .flow_control = pause_after_s }});
+                    self.pause_after_raised = false;
+                }
+            },
+
+            .flow_control => {},
+
+            .client_size, .resize_client => {},
+
+            .resize_sample_before => if (self.resize_inflight) |*inflight| {
+                inflight.before = parseResizeSamples(
+                    inflight.arena.allocator(),
+                    content,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => failed: {
+                        inflight.failed = true;
+                        break :failed &.{};
+                    },
+                };
+            },
+
+            // The group's last member finishes the resize.
+            .resize_sample_after => if (self.resize_inflight) |*inflight| {
+                if (inflight.screens.len == 0) {
+                    try self.finishResize(arena_alloc, actions, content);
+                } else {
+                    inflight.after = try inflight.arena.allocator().dupe(u8, content);
+                }
+            },
+
+            .resize_screen => |capture| if (self.resize_inflight) |*inflight| {
+                for (inflight.screens) |*screen| {
+                    if (screen.capture.id == capture.id) {
+                        screen.reply = try inflight.arena.allocator().dupe(u8, content);
+                    }
+                }
+                if (inflight.lastScreen(capture.id)) {
+                    try self.finishResize(arena_alloc, actions, inflight.after);
+                }
+            },
+        }
+        return null;
+    }
+
+    /// A pane's pending capture: the start of an escape sequence its program
+    /// hasn't finished.
+    const PendingReply = union(enum) {
+        /// The capture's octal-escaped reply.
+        captured: []const u8,
+
+        /// The reply was too large to keep, and the program's output carries
+        /// on the sequence it starts. Null if its start leaves none.
+        dropped: ?PendingRemainder,
+    };
+
+    /// The reply of a pending capture too large to keep, from its
+    /// octal-escaped start.
+    fn droppedPendingReply(head: []const u8) PendingReply {
+        // tmux escapes backslashes too, so every backslash starts an escape,
+        // and the last one may be cut off.
+        var end: usize = @min(head.len, control.Parser.block_head_capacity);
+        if (std.mem.lastIndexOfScalar(u8, head[0..end], '\\')) |i| {
+            if (end - i < 4) end = i;
+        }
+        var buffer: [control.Parser.block_head_capacity]u8 = undefined;
+        @memcpy(buffer[0..end], head[0..end]);
+        return .{ .dropped = PendingRemainder.after(control.decodeEscapedOutput(buffer[0..end])) };
+    }
+
+    /// The command left no reply to apply: tmux refused it, skipped it, or
+    /// its reply was too large to keep.
+    fn receivedCommandFailure(
+        self: *Viewer,
+        actions: *std.ArrayList(Action),
+        command: Command,
+        refresh_pane_id: ?usize,
+        completion: CommandCompletion,
+    ) !?ExitReason {
+        // A refresh targets an already-published pane. A capture can fail if
+        // that pane disappears while the group is in flight; keep the rest of
+        // the client alive and leave the pane behind the hydration barrier
+        // until authoritative topology removes it. Channel supplies a
+        // completion for every skipped member, so FIFO correlation remains
+        // intact without emitting a false pane-changed completion.
+        switch (command) {
+            // The pane keeps its own history.
+            .pane_history => |capture| if (capture.refill) {
+                if (self.panes.get(capture.id)) |pane| pane.history_refill_pending = false;
+                return null;
+            },
+            else => {},
+        }
+        if (refresh_pane_id != null) return null;
+
+        // tmux ran a capture whose reply was too large, so its pane exists
+        // and the rest of its group ran; listing the session's panes can't
+        // help it.
+        if (completion != .too_large) if (command.hydrationPane()) |pane_id| {
+            try self.hydrationNotRun(pane_id, completion == .failure);
+            return null;
+        };
+        if (command.isHydration()) return error.HydrationFailed;
+        switch (command) {
+            .pane_metadata, .user, .flow_control => return null,
+
+            // tmux skips the rest of a group after a failed member, so the
+            // after sample always reports the outcome.
+            .resize_sample_before, .resize_client => {
+                if (self.resize_inflight) |*inflight| inflight.failed = true;
+                return null;
+            },
+            .resize_sample_after => {
+                // tmux skips the screen captures after it, and the last
+                // finishes the resize.
+                if (self.resize_inflight) |inflight| if (inflight.screens.len > 0) return null;
+                var arena = self.action_arena.promote(self.alloc);
+                defer self.action_arena = arena.state;
+                try self.finishResize(arena.allocator(), actions, null);
+                return null;
+            },
+
+            // A pane without its screen resizes as if none was asked for.
+            .resize_screen => |capture| {
+                const inflight = self.resize_inflight orelse return null;
+                if (!inflight.lastScreen(capture.id)) return null;
+                var arena = self.action_arena.promote(self.alloc);
+                defer self.action_arena = arena.state;
+                try self.finishResize(arena.allocator(), actions, inflight.after);
+                return null;
+            },
+            else => return error.CommandFailed,
+        }
+    }
+
+    fn receivedTmuxVersion(
+        self: *Viewer,
+        content: []const u8,
+    ) !?ExitReason {
+        const line = std.mem.trim(u8, content, " \t\r\n");
+        if (line.len == 0) return null;
+
+        const data = output.parseFormatStruct(
+            Format.tmux_version.Struct(),
+            line,
+            Format.tmux_version.delim,
+        ) catch |err| {
+            log.info("failed to parse tmux version: {s}", .{line});
+            return err;
+        };
+
+        if (!supportsTmuxVersion(data.version)) {
+            log.warn(
+                "unsupported tmux version={s}; minimum supported version={s}",
+                .{ data.version, minimum_tmux_version },
+            );
+            return .{ .unsupported_version = data.version };
+        }
+
+        if (self.tmux_version.len > 0) {
+            self.alloc.free(self.tmux_version);
+        }
+        self.tmux_version = try self.alloc.dupe(u8, data.version);
+        return null;
+    }
+
+    fn supportsTmuxVersion(version_raw: []const u8) bool {
+        const version = parseTmuxVersion(version_raw) orelse return false;
+        const minimum = parseTmuxVersion(minimum_tmux_version).?;
+        return version.major > minimum.major or
+            (version.major == minimum.major and version.minor >= minimum.minor);
+    }
+
+    const TmuxVersion = struct {
+        major: usize,
+        minor: usize,
+    };
+
+    fn parseTmuxVersion(version_raw: []const u8) ?TmuxVersion {
+        var version = std.mem.trim(u8, version_raw, " \t\r\n");
+        if (std.mem.startsWith(u8, version, "next-")) version = version[5..];
+
+        const dot = std.mem.indexOfScalar(u8, version, '.') orelse return null;
+        const major = std.fmt.parseInt(usize, version[0..dot], 10) catch return null;
+
+        var minor_end = dot + 1;
+        while (minor_end < version.len and std.ascii.isDigit(version[minor_end])) {
+            minor_end += 1;
+        }
+        if (minor_end == dot + 1) return null;
+        const minor = std.fmt.parseInt(
+            usize,
+            version[dot + 1 .. minor_end],
+            10,
+        ) catch return null;
+
+        return .{ .major = major, .minor = minor };
+    }
+
+    const WindowListData = struct {
+        session_id: usize,
+        window_id: usize,
+        window_active: bool,
+        pane_id: usize,
+        window_width: usize,
+        window_height: usize,
+        window_layout: []const u8,
+        window_visible_layout: []const u8,
+        window_name: []const u8,
+    };
+
+    fn parseWindowListPrefix(
+        line: []const u8,
+    ) error{InvalidWindowRecord}!WindowListData {
+        const data = output.parseFormatStruct(
+            Format.list_windows_prefix.Struct(),
+            line,
+            Format.list_windows_prefix.delim,
+        ) catch return error.InvalidWindowRecord;
+        return .{
+            .session_id = data.session_id,
+            .window_id = data.window_id,
+            .window_active = data.window_active,
+            .pane_id = data.pane_id,
+            .window_width = data.window_width,
+            .window_height = data.window_height,
+            .window_layout = data.window_layout,
+            .window_visible_layout = data.window_visible_layout,
+            .window_name = "",
+        };
+    }
+
+    fn parseWindowListLine(
+        line: []const u8,
+    ) error{InvalidWindowRecord}!WindowListData {
+        var field_start: usize = 0;
+        var prefix_end: ?usize = null;
+        for (0..Format.list_windows_prefix.vars.len) |field_index| {
+            const relative = std.mem.indexOfScalar(
+                u8,
+                line[field_start..],
+                Format.list_windows.delim,
+            ) orelse break;
+            const delimiter_index = field_start + relative;
+            if (field_index + 1 == Format.list_windows_prefix.vars.len) {
+                prefix_end = delimiter_index;
+                break;
+            }
+            field_start = delimiter_index + 1;
+        }
+
+        const end = prefix_end orelse return error.InvalidWindowRecord;
+        var data = try parseWindowListPrefix(line[0..end]);
+        data.window_name = line[end + 1 ..];
+        return data;
+    }
+
+    fn receivedListWindows(
+        self: *Viewer,
+        arena_alloc: Allocator,
+        actions: *std.ArrayList(Action),
+        content: []const u8,
+    ) !void {
+        // Reserve the action before mutating our model so a failure can't
+        // publish new state without its corresponding notification.
+        try actions.ensureUnusedCapacity(arena_alloc, 1);
+
+        // This stores our new window state from this list-windows output.
+        var windows: std.ArrayList(Window) = .empty;
+        var owns_windows = true;
+        defer {
+            if (owns_windows) {
+                for (windows.items) |*window| window.deinit(self.alloc);
+            }
+            windows.deinit(self.alloc);
+        }
+
+        var pending: ?WindowListData = null;
+        var pending_name: std.ArrayList(u8) = .empty;
+        defer pending_name.deinit(self.alloc);
+
+        // The name is the final field and may contain newlines. A line that
+        // is not a complete record therefore continues the preceding name.
+        var it = std.mem.splitScalar(u8, content, '\n');
+        while (it.next()) |line_raw| {
+            const line = std.mem.trimEnd(u8, line_raw, "\r");
+            const data = parseWindowListLine(line) catch {
+                if (pending == null) {
+                    log.info("list-windows response does not begin with a record", .{});
+                    return error.InvalidWindowRecord;
+                }
+                try pending_name.append(self.alloc, '\n');
+                try pending_name.appendSlice(self.alloc, line);
+                continue;
+            };
+
+            if (pending) |previous| {
+                try self.appendWindowListRecord(
+                    &windows,
+                    previous,
+                    &pending_name,
+                );
+            }
+            pending = data;
+            try pending_name.appendSlice(self.alloc, data.window_name);
+        }
+
+        const final = pending orelse return error.InvalidWindowRecord;
+        try self.appendWindowListRecord(&windows, final, &pending_name);
+
+        // Sync up our layouts. This will populate unknown panes, prune, etc.
+        try self.syncLayouts(windows.items, .all);
+        owns_windows = false;
+
+        // A complete list-windows response is the authoritative topology cut.
+        // Carries not claimed by one of its panes cannot belong to this
+        // session. Partial layout-change notifications must not clear them.
+        self.untracked_utf8.clearRetainingCapacity();
+
+        // Publish the Viewer-owned slice. `windows` is temporary and its
+        // backing allocation is freed when this function returns.
+        actions.appendAssumeCapacity(.{ .windows = self.windows.items });
+        try self.afterTopologyChange();
+    }
+
+    fn appendWindowListRecord(
+        self: *Viewer,
+        windows: *std.ArrayList(Window),
+        data: WindowListData,
+        pending_name: *std.ArrayList(u8),
+    ) !void {
+        var arena: ArenaAllocator = .init(self.alloc);
+        errdefer arena.deinit();
+        const window_alloc = arena.allocator();
+        const layout: Layout = Layout.parseWithChecksum(
+            window_alloc,
+            data.window_layout,
+        ) catch |err| {
+            log.info(
+                "failed to parse window layout id={} layout={s}",
+                .{ data.window_id, data.window_layout },
+            );
+            return err;
+        };
+        const is_zoomed = !std.mem.eql(
+            u8,
+            data.window_layout,
+            data.window_visible_layout,
+        );
+        const visible_layout: Layout = if (is_zoomed)
+            Layout.parseWithChecksum(
+                window_alloc,
+                data.window_visible_layout,
+            ) catch |err| {
+                log.info(
+                    "failed to parse visible window layout id={} layout={s}",
+                    .{ data.window_id, data.window_visible_layout },
+                );
+                return err;
+            }
+        else
+            layout;
+
+        const name: []const u8 = if (pending_name.items.len == 0)
+            ""
+        else
+            try pending_name.toOwnedSlice(self.alloc);
+        errdefer if (name.len > 0) self.alloc.free(name);
+
+        try windows.append(self.alloc, .{
+            .id = data.window_id,
+            .name = name,
+            .width = data.window_width,
+            .height = data.window_height,
+            .is_zoomed = is_zoomed,
+            .is_active = data.window_active,
+            .active_pane_id = data.pane_id,
+            .layout_arena = arena.state,
+            .layout = layout,
+            .visible_layout = visible_layout,
+        });
+    }
+
+    fn receivedPaneState(
+        self: *Viewer,
+        refresh_id: ?usize,
+        content: []const u8,
+    ) !bool {
+        var metadata_changed = false;
+        var it = std.mem.splitScalar(u8, content, '\n');
+        while (it.next()) |line_raw| {
+            const line = std.mem.trimEnd(u8, line_raw, "\r");
+            if (line.len == 0) continue;
+
+            const data = output.parseFormatStructFinalRemainder(
+                Format.list_panes.Struct(),
+                line,
+                Format.list_panes.delim,
+            ) catch |err| {
+                log.info("failed to parse list-panes line: {s}", .{line});
+                return err;
+            };
+            // Get the pane for this ID
+            const entry = self.panes.getEntry(data.pane_id) orelse {
+                log.info("received pane state for untracked pane id={}", .{data.pane_id});
+                continue;
+            };
+            const pane: *Pane = entry.value_ptr.*;
+            const hydrate_terminal = if (refresh_id) |id| hydrate: {
+                if (data.pane_id != id or pane.phase != .refreshing) continue;
+                break :hydrate true;
+            } else pane.phase == .initial_hydrating;
+
+            metadata_changed = try self.updatePaneMetadata(
+                pane,
+                data.pane_current_command,
+                data.pane_current_path,
+            ) or metadata_changed;
+            pane.history_size = data.history_size;
+
+            if (!hydrate_terminal) continue;
+            if (pane.phase == .refreshing) {
+                try pane.snapshot.keep(self.alloc, .state, line);
+                continue;
+            }
+
+            const terminal_owner = pane.terminal_owner;
+            terminal_owner.mutex.lockUncancelable(terminal_owner.terminal.io());
+            defer terminal_owner.mutex.unlock(terminal_owner.terminal.io());
+            try self.hydratePaneState(pane, &terminal_owner.terminal, data);
+        }
+
+        return metadata_changed;
+    }
+
+    /// Clear what a recapture replaces, before its replies are applied to
+    /// the pane's locked terminal.
+    fn clearForRecapture(pane: *Pane, t: *Terminal) void {
+        // Replace only content that the snapshots reconstruct. A DEC
+        // RIS/fullReset would also discard live protocol state that
+        // tmux does not expose, including charset and Kitty keyboard
+        // state. Title, pwd, colors, palette, and terminal modes stay
+        // intact until the pane-state fields overwrite the subset tmux
+        // reports.
+        const active_key = t.screens.active_key;
+        for ([_]ScreenSet.Key{ .primary, .alternate }) |key| {
+            const screen = t.screens.get(key) orelse continue;
+            t.screens.switchTo(key);
+            t.eraseDisplay(.scroll_complete, false);
+            screen.eraseHistory(null);
+            screen.clearSelection();
+        }
+        t.screens.switchTo(active_key);
+
+        // Snapshot replay starts at a fresh protocol boundary. The
+        // canonical Terminal and SharedTerminal identities remain
+        // unchanged; only the private parser state is replaced.
+        pane.stream.deinit();
+        pane.stream = Pane.terminalStream(t);
+    }
+
+    /// Clear a screen-first recapture's screens: the alternate screen whole,
+    /// the normal screen's rows but not its history. The normal screen's
+    /// rows are cleared directly: an erase of the display could push them
+    /// into the history it keeps.
+    fn clearScreensKeepingHistory(pane: *Pane, t: *Terminal) void {
+        const active_key = t.screens.active_key;
+        if (t.screens.get(.alternate)) |alternate| {
+            t.screens.switchTo(.alternate);
+            t.eraseDisplay(.scroll_complete, false);
+            alternate.eraseHistory(null);
+            alternate.clearSelection();
+        }
+        if (t.screens.get(.primary)) |primary| {
+            t.screens.switchTo(.primary);
+            primary.clearRows(.{ .active = .{} }, null, false);
+            primary.clearSelection();
+        }
+        t.screens.switchTo(active_key);
+        pane.stream.deinit();
+        pane.stream = Pane.terminalStream(t);
+    }
+
+    /// Apply a pane's tmux state to its locked terminal.
+    fn hydratePaneState(
+        self: *Viewer,
+        pane: *Pane,
+        t: *Terminal,
+        data: Format.list_panes.Struct(),
+    ) !void {
+        const cols = std.math.cast(
+            size.CellCountInt,
+            data.pane_width,
+        ) orelse return error.InvalidPaneGeometry;
+        const rows = std.math.cast(
+            size.CellCountInt,
+            data.pane_height,
+        ) orelse return error.InvalidPaneGeometry;
+        if (cols == 0 or rows == 0) return error.InvalidPaneGeometry;
+        pane.layout_cols = cols;
+        pane.layout_rows = rows;
+
+        if (pane.phase == .refreshing and pane.recapture_screen_first) {
+            // Sized first, so its own history reflows as tmux's did, then
+            // only the screens are cleared for tmux's.
+            try t.resize(self.alloc, .{ .cols = cols, .rows = rows, .cell_size_px = keptCellSize(t) });
+            clearScreensKeepingHistory(pane, t);
+        } else if (pane.phase == .refreshing) {
+            clearForRecapture(pane, t);
+            try t.resize(self.alloc, .{ .cols = cols, .rows = rows, .cell_size_px = keptCellSize(t) });
+        } else if (t.cols != cols or t.rows != rows) {
+            try t.resize(self.alloc, .{ .cols = cols, .rows = rows, .cell_size_px = keptCellSize(t) });
+        }
+
+        pane.active_screen = if (data.alternate_on) .alternate else .primary;
+        pane.has_history = data.history_size > 0;
+        _ = try t.switchScreen(pane.active_screen);
+
+        // Set cursor position on the appropriate screen (tmux uses 0-based)
+        const screen = t.screens.active;
+        pane.cursor = position: {
+            const x = std.math.cast(
+                size.CellCountInt,
+                data.cursor_x,
+            ) orelse break :position null;
+            const y = std.math.cast(
+                size.CellCountInt,
+                data.cursor_y,
+            ) orelse break :position null;
+            if (y >= screen.pages.rows) break :position null;
+
+            // tmux reports a cursor waiting to wrap one column past the
+            // last.
+            if (x == screen.pages.cols) {
+                break :position .{ .x = x - 1, .y = y, .pending_wrap = true };
+            }
+            if (x > screen.pages.cols) break :position null;
+            break :position .{ .x = x, .y = y };
+        };
+
+        // Set cursor shape on the canonical screen.
+        if (std.mem.eql(u8, data.cursor_shape, "block")) {
+            screen.cursor.cursor_style = .block;
+        } else if (std.mem.eql(u8, data.cursor_shape, "underline")) {
+            screen.cursor.cursor_style = .underline;
+        } else if (std.mem.eql(u8, data.cursor_shape, "bar")) {
+            screen.cursor.cursor_style = .bar;
+        }
+
+        // Tmux's alternate_saved coordinates are the primary cursor
+        // saved while the alternate screen is active.
+        const primary = t.screens.get(.primary).?;
+        pane.saved_primary_cursor = position: {
+            const x = std.math.cast(
+                size.CellCountInt,
+                data.alternate_saved_x,
+            ) orelse break :position null;
+            const y = std.math.cast(
+                size.CellCountInt,
+                data.alternate_saved_y,
+            ) orelse break :position null;
+
+            // If our coordinates are outside our screen we ignore it.
+            // tmux actually sends MAX_INT for when there isn't a set
+            // cursor position, so this isn't theoretical.
+            if (x >= primary.pages.cols or y >= primary.pages.rows) {
+                break :position null;
+            }
+
+            break :position .{ .x = x, .y = y };
+        };
+
+        // Set cursor visibility
+        t.modes.set(.cursor_visible, data.cursor_flag);
+
+        // Set cursor blinking
+        t.modes.set(.cursor_blinking, data.cursor_blinking);
+
+        // Terminal modes
+        t.modes.set(.insert, data.insert_flag);
+        t.modes.set(.wraparound, data.wrap_flag);
+        t.modes.set(.keypad_keys, data.keypad_flag);
+        t.modes.set(.cursor_keys, data.keypad_cursor_flag);
+        t.modes.set(.origin, data.origin_flag);
+
+        // Mouse modes
+        reconcileMouseState(t, data);
+
+        // tmux reports neither focus reporting nor bracketed paste, so
+        // those two modes stay as the pane's own output last set them.
+
+        // Scroll region (tmux uses 0-based values)
+        scroll: {
+            const scroll_top = std.math.cast(
+                size.CellCountInt,
+                data.scroll_region_upper,
+            ) orelse break :scroll;
+            const scroll_bottom = std.math.cast(
+                size.CellCountInt,
+                data.scroll_region_lower,
+            ) orelse break :scroll;
+
+            // Ignore invalid regions. The terminal assumes the scroll
+            // region is always within the screen bounds.
+            if (scroll_top >= scroll_bottom or
+                scroll_bottom >= t.rows) break :scroll;
+
+            t.scrolling_region.top = scroll_top;
+            t.scrolling_region.bottom = scroll_bottom;
+        }
+
+        // Tab stops - parse comma-separated list and set
+        t.tabstops.reset(0); // Clear all tabstops first
+        if (data.pane_tabs.len > 0) {
+            var tabs_it = std.mem.splitScalar(u8, data.pane_tabs, ',');
+            while (tabs_it.next()) |tab_str| {
+                const col = std.fmt.parseInt(usize, tab_str, 10) catch continue;
+                const col_cell = std.math.cast(size.CellCountInt, col) orelse continue;
+                if (col_cell >= t.cols) continue;
+                t.tabstops.set(col_cell);
+            }
+        }
+    }
+
+    fn receivedPaneMetadata(
+        self: *Viewer,
+        content: []const u8,
+    ) !bool {
+        var changed = false;
+        var it = std.mem.splitScalar(u8, content, '\n');
+        while (it.next()) |line_raw| {
+            const line = std.mem.trimEnd(u8, line_raw, "\r");
+            if (line.len == 0) continue;
+
+            const data = output.parseFormatStructFinalRemainder(
+                Format.pane_metadata.Struct(),
+                line,
+                Format.pane_metadata.delim,
+            ) catch |err| {
+                log.info("failed to parse pane metadata line: {s}", .{line});
+                return err;
+            };
+            const pane = self.panes.get(data.pane_id) orelse continue;
+            changed = try self.updatePaneMetadata(
+                pane,
+                data.pane_current_command,
+                data.pane_current_path,
+            ) or changed;
+        }
+        return changed;
+    }
+
+    fn updatePaneMetadata(
+        self: *Viewer,
+        pane: *Pane,
+        current_command: []const u8,
+        current_path: []const u8,
+    ) Allocator.Error!bool {
+        var changed = false;
+        if (!std.mem.eql(u8, pane.current_command, current_command)) {
+            const value = if (current_command.len == 0)
+                ""
+            else
+                try self.alloc.dupe(u8, current_command);
+            if (pane.current_command.len > 0) self.alloc.free(pane.current_command);
+            pane.current_command = value;
+            changed = true;
+        }
+        if (!std.mem.eql(u8, pane.current_path, current_path)) {
+            const value = if (current_path.len == 0)
+                ""
+            else
+                try self.alloc.dupe(u8, current_path);
+            if (pane.current_path.len > 0) self.alloc.free(pane.current_path);
+            pane.current_path = value;
+            changed = true;
+        }
+        return changed;
+    }
+
+    /// Reconcile the subset of mouse state exposed by a tmux pane snapshot.
+    /// ModeState retains independently enabled DEC modes while the flags hold
+    /// their effective order. Tmux supplies new ordering for reported modes,
+    /// but no disable evidence for X10 events or URXVT/SGR-pixels formats, so
+    /// those raw bits must remain untouched.
+    fn reconcileMouseState(
+        terminal: *Terminal,
+        data: Format.list_panes.Struct(),
+    ) void {
+        const event_any = data.mouse_all_flag;
+        const event_button = !event_any and data.mouse_button_flag;
+        const event_normal = !event_any and
+            !event_button and
+            data.mouse_standard_flag;
+        terminal.modes.set(.mouse_event_any, event_any);
+        terminal.modes.set(.mouse_event_button, event_button);
+        terminal.modes.set(.mouse_event_normal, event_normal);
+        if (event_any) {
+            terminal.flags.mouse_event = .any;
+        } else if (event_button) {
+            terminal.flags.mouse_event = .button;
+        } else if (event_normal) {
+            terminal.flags.mouse_event = .normal;
+        } else if (terminal.flags.mouse_event != .x10) {
+            terminal.flags.mouse_event = .none;
+        }
+
+        const format_sgr = data.mouse_sgr_flag;
+        const format_utf8 = !format_sgr and data.mouse_utf8_flag;
+        terminal.modes.set(.mouse_format_sgr, format_sgr);
+        terminal.modes.set(.mouse_format_utf8, format_utf8);
+        if (format_sgr) {
+            terminal.flags.mouse_format = .sgr;
+        } else if (format_utf8) {
+            terminal.flags.mouse_format = .utf8;
+        } else switch (terminal.flags.mouse_format) {
+            .urxvt, .sgr_pixels => {},
+            else => terminal.flags.mouse_format = .x10,
+        }
+    }
+
+    fn receivedPaneHistory(
+        self: *Viewer,
+        id: usize,
+        content: []const u8,
+    ) !void {
+        const pane = self.panes.get(id) orelse {
+            log.info("received pane history for untracked pane id={}", .{id});
+            return;
+        };
+        if (pane.phase == .refreshing) return pane.snapshot.keep(self.alloc, .history, content);
+        const terminal_owner = pane.terminal_owner;
+        terminal_owner.mutex.lockUncancelable(terminal_owner.terminal.io());
+        defer terminal_owner.mutex.unlock(terminal_owner.terminal.io());
+        try hydratePaneHistory(pane, &terminal_owner.terminal, content);
+    }
+
+    /// Queue the capture of tmux's history alone, without a pause, that
+    /// follows a screen-first recapture.
+    fn queueHistoryRefill(self: *Viewer, pane_id: usize, pane: *Pane) Allocator.Error!void {
+        const line_limit = pane.history_line_limit orelse self.options.history_line_limit;
+        if (line_limit != null and line_limit.? == 0) return;
+        try self.command_queue.ensureUnusedCapacity(self.alloc, 1);
+        self.command_queue.appendAssumeCapacity(.{
+            .command = .{ .pane_history = .{ .id = pane_id, .line_limit = line_limit, .refill = true } },
+            .group_end = true,
+            .refresh_pane_id = pane_id,
+        });
+        pane.history_refill_pending = true;
+    }
+
+    /// tmux's history after a screen-first recapture. True when it replaced
+    /// the pane's own; a pane where it can't be placed exactly goes stale.
+    fn receivedHistoryRefill(self: *Viewer, id: usize, content: []const u8) !bool {
+        const pane = self.panes.get(id) orelse return false;
+        if (!pane.history_refill_pending) return false;
+        pane.history_refill_pending = false;
+        if (pane.phase != .live) return false;
+        const owner = pane.terminal_owner;
+        owner.mutex.lockUncancelable(owner.terminal.io());
+        defer owner.mutex.unlock(owner.terminal.io());
+        const t = &owner.terminal;
+
+        // The program took the alternate screen since; the normal screen's
+        // history waits there untouched.
+        if (t.screens.active_key != .primary) return false;
+        if (try self.refillHistory(pane, t, content)) return true;
+
+        log.info("history refill without one clean overlap; recapturing pane id={}", .{id});
+        pane.resize_stale = false;
+        pane.stale = true;
+        return false;
+    }
+
+    /// Rows the pane's newest history must match in tmux's to place it.
+    const refill_anchor_rows = 16;
+
+    /// Replace the normal screen's history with tmux's `content`, keeping
+    /// the screen. The pane's newest history rows must appear exactly once
+    /// in tmux's: tmux's rows after them are output the pane hasn't had
+    /// yet, which its output brings. False, with the pane untouched, when
+    /// they don't.
+    fn refillHistory(self: *Viewer, pane: *Pane, t: *Terminal, content: []const u8) !bool {
+        const screen = t.screens.active;
+        const own_rows = historyRowCount(screen);
+        const k = @min(refill_anchor_rows, own_rows);
+        if (k == 0) return false;
+        const anchor = try historyRows(self.alloc, screen, own_rows - k);
+        defer freeRows(self.alloc, anchor);
+        for (anchor) |row| {
+            if (row.len > 0) break;
+        } else return false;
+
+        var scratch = try Terminal.init(t.io(), self.alloc, .{
+            .cols = t.cols,
+            .rows = t.rows,
+            .max_scrollback_bytes = null,
+        });
+        defer scratch.deinit(self.alloc);
+        try hydratePaneHistory(pane, &scratch, content);
+        const tmux = try historyRows(self.alloc, scratch.screens.active, 0);
+        defer freeRows(self.alloc, tmux);
+
+        // tmux prints one line per row at the pane's width; any other count
+        // means its rows can't be cut from the reply.
+        const lines = if (content.len == 0) 0 else std.mem.count(u8, content, "\n") + 1;
+        if (lines != tmux.len) return false;
+
+        var end: ?usize = null;
+        var i: usize = 0;
+        while (i + k <= tmux.len) : (i += 1) {
+            for (anchor, tmux[i .. i + k]) |a, b| {
+                if (!std.mem.eql(u8, a, b)) break;
+            } else {
+                if (end != null) return false;
+                end = i + k;
+            }
+        }
+        const kept_rows = end orelse return false;
+        var cut: usize = content.len;
+        if (kept_rows < lines) {
+            var newlines: usize = 0;
+            for (content, 0..) |c, at| if (c == '\n') {
+                newlines += 1;
+                if (newlines == kept_rows) {
+                    cut = at;
+                    break;
+                }
+            };
+        }
+
+        // The screen as drawn, to write back under the new history.
+        var drawn: std.Io.Writer.Allocating = .init(self.alloc);
+        defer drawn.deinit();
+        {
+            var screen_formatter: formatter.ScreenFormatter = .init(screen, .{
+                .emit = .vt,
+                .unwrap = false,
+                .trim = false,
+            });
+            screen_formatter.content = .{ .selection = Selection.init(
+                screen.pages.getTopLeft(.active),
+                screen.pages.getBottomRight(.active).?,
+                false,
+            ) };
+            try screen_formatter.format(&drawn.writer);
+        }
+        var drawn_bytes = drawn.written();
+        while (std.mem.endsWith(u8, drawn_bytes, "\r\n")) drawn_bytes = drawn_bytes[0 .. drawn_bytes.len - 2];
+
+        const cursor = screen.cursor;
+        screen.eraseHistory(null);
+        screen.clearRows(.{ .active = .{} }, null, false);
+        if (cut > 0) try hydratePaneHistory(pane, t, content[0..cut]);
+        try hydrateScreen(t, .primary, drawn_bytes);
+        Pane.restoreCursor(t.screens.active, .{
+            .x = cursor.x,
+            .y = cursor.y,
+            .pending_wrap = cursor.pending_wrap,
+        });
+        t.screens.active.clearSelection();
+        pane.region_rows_baseline = t.region_rows_scrolled_out;
+        // Kitty pictures placed in the rows rewritten are gone; their
+        // placeholder cells point at the kept uploads again.
+        pane.replayKittyLocked();
+        return true;
+    }
+
+    /// The screen's history rows from row `first` as plain text, trailing
+    /// blanks trimmed.
+    fn historyRows(alloc: Allocator, screen: *const Screen, first: usize) ![][]u8 {
+        var rows: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (rows.items) |row| alloc.free(row);
+            rows.deinit(alloc);
+        }
+        if (first >= historyRowCount(screen)) return rows.toOwnedSlice(alloc);
+        var it = screen.pages.rowIterator(.right_down, .{ .history = .{
+            .y = std.math.cast(size.CellCountInt, first) orelse return error.InvalidPaneGeometry,
+        } }, null);
+        while (it.next()) |pin| {
+            var text: std.Io.Writer.Allocating = .init(alloc);
+            defer text.deinit();
+            try screen.dumpString(&text.writer, .{ .tl = pin, .br = pin, .unwrap = false });
+            const trimmed = std.mem.trimEnd(u8, text.written(), " \n");
+            try rows.append(alloc, try alloc.dupe(u8, trimmed));
+        }
+        return rows.toOwnedSlice(alloc);
+    }
+
+    fn freeRows(alloc: Allocator, rows: [][]u8) void {
+        for (rows) |row| alloc.free(row);
+        alloc.free(rows);
+    }
+
+    fn hydratePaneHistory(pane: *const Pane, t: *Terminal, content: []const u8) !void {
+        if (!pane.has_history) return;
+        const replay_state = try SnapshotReplayState.begin(t, .primary);
+        defer replay_state.restore(t);
+        const screen: *Screen = t.screens.active;
+
+        // The history is written from the top of an empty screen. Written
+        // from where the cursor is (a recapture sets it from the pane's state
+        // first, often on the bottom row), every row above it would be pushed
+        // into the history ahead of tmux's: blank rows, or the screen's old
+        // lines shown again just above the replayed ones.
+        t.eraseDisplay(.complete, false);
+        t.setCursorPos(1, 1);
+
+        // Get a VT stream from the terminal so we can send data as-is into
+        // it. This will populate the active area too so it won't be exactly
+        // correct but we'll get the active contents soon.
+        var stream = t.vtStream();
+        defer stream.deinit();
+        stream.nextSlice(content);
+
+        try t.setAttribute(.unset);
+
+        // Populate the active area to be empty since this is only history.
+        // We'll fill it with blanks and move the cursor to the top-left.
+        t.carriageReturn();
+        for (0..t.rows) |_| try t.index();
+        t.setCursorPos(1, 1);
+
+        // Our active area should be empty
+        if (comptime std.debug.runtime_safety) {
+            var discarding: std.Io.Writer.Discarding = .init(&.{});
+            screen.dumpString(&discarding.writer, .{
+                .tl = screen.pages.getTopLeft(.active),
+                .unwrap = false,
+            }) catch unreachable;
+            assert(discarding.count == 0);
+        }
+    }
+
+    fn receivedPaneSavedVisible(
+        self: *Viewer,
+        id: usize,
+        content: []const u8,
+    ) !void {
+        const pane = self.panes.get(id) orelse {
+            log.info("received saved pane content for untracked pane id={}", .{id});
+            return;
+        };
+        if (pane.phase == .refreshing) return pane.snapshot.keep(self.alloc, .saved_visible, content);
+        const terminal_owner = pane.terminal_owner;
+        terminal_owner.mutex.lockUncancelable(terminal_owner.terminal.io());
+        defer terminal_owner.mutex.unlock(terminal_owner.terminal.io());
+        try hydratePaneSavedVisible(pane, &terminal_owner.terminal, content);
+    }
+
+    fn hydratePaneSavedVisible(pane: *Pane, t: *Terminal, content: []const u8) !void {
+        if (pane.active_screen != .alternate) return;
+        // tmux prints one line per row; the reply drops the last newline.
+        pane.saved_primary_rows = if (content.len == 0) 0 else std.mem.count(u8, content, "\n") + 1;
+        try hydrateScreen(t, .primary, content);
+    }
+
+    fn receivedPaneVisible(
+        self: *Viewer,
+        id: usize,
+        content: []const u8,
+    ) !void {
+        const pane = self.panes.get(id) orelse {
+            log.info("received pane visible for untracked pane id={}", .{id});
+            return;
+        };
+        if (pane.phase == .refreshing) return pane.snapshot.keep(self.alloc, .visible, content);
+        const terminal_owner = pane.terminal_owner;
+        terminal_owner.mutex.lockUncancelable(terminal_owner.terminal.io());
+        defer terminal_owner.mutex.unlock(terminal_owner.terminal.io());
+        try hydrateScreen(&terminal_owner.terminal, pane.active_screen, content);
+    }
+
+    fn hydrateScreen(
+        t: *Terminal,
+        screen_key: ScreenSet.Key,
+        content: []const u8,
+    ) !void {
+        const replay_state = try SnapshotReplayState.begin(t, screen_key);
+        defer replay_state.restore(t);
+
+        // Erase the active area and reset the cursor to the top-left
+        // before writing the visible content.
+        t.eraseDisplay(.complete, false);
+        t.setCursorPos(1, 1);
+
+        var stream = t.vtStream();
+        defer stream.deinit();
+        stream.nextSlice(content);
+    }
+
+    /// Takes the kitty image uploads `from`'s panes kept, for this viewer's panes of the same ids to send to their
+    /// terminals as they hydrate: a reconnect's new client gets the images the old one had. Both viewers allocate
+    /// with the same allocator.
+    pub fn carryKittyImages(self: *Viewer, from: *Viewer) Allocator.Error!KittyCarry {
+        var carried: KittyCarry = .{};
+        var it = from.panes.iterator();
+        while (it.next()) |entry| {
+            const pane = entry.value_ptr.*;
+            if (pane.kitty.count() == 0) continue;
+            carried.images += pane.kitty.count();
+            carried.bytes += pane.kitty.total;
+            const slot = try self.carried_kitty.getOrPut(self.alloc, entry.key_ptr.*);
+            if (!slot.found_existing) slot.value_ptr.* = .{};
+            try slot.value_ptr.adopt(self.alloc, &pane.kitty);
+        }
+        return carried;
+    }
+
+    /// What `carryKittyImages` took: the uploads and their bytes, across panes.
+    pub const KittyCarry = struct {
+        images: usize = 0,
+        bytes: usize = 0,
+    };
+
+    fn receivedPanePending(
+        self: *Viewer,
+        id: usize,
+        reply: PendingReply,
+    ) !bool {
+        const pane = self.panes.get(id) orelse {
+            log.info("received pending pane content for untracked pane id={}", .{id});
+            return false;
+        };
+
+        const terminal_owner = pane.terminal_owner;
+        terminal_owner.mutex.lockUncancelable(terminal_owner.terminal.io());
+        defer terminal_owner.mutex.unlock(terminal_owner.terminal.io());
+        const t = &terminal_owner.terminal;
+        if (pane.phase == .refreshing) try self.hydrateSnapshot(pane, t);
+
+        Pane.restoreCursor(t.screens.get(.primary).?, pane.saved_primary_cursor);
+        _ = try t.switchScreen(pane.active_screen);
+        Pane.restoreCursor(t.screens.active, pane.cursor);
+
+        // Uploads a previous client's pane kept come back with it: a reconnect starts a new terminal, which never
+        // had them, and tmux keeps no passthrough data.
+        if (self.carried_kitty.fetchRemove(id)) |carried| {
+            var cache = carried.value;
+            pane.kitty.adopt(self.alloc, &cache) catch |err| {
+                log.warn("carried kitty uploads not kept error={}", .{err});
+            };
+            cache.deinit(self.alloc);
+        }
+        // The hydration may have erased the terminal's kitty images; its placeholder cells point at them again.
+        pane.replayKittyLocked();
+
+        pane.pending_remainder = null;
+        if (pane.passthrough.isInside()) pane.recaptures_inside_passthrough +|= 1;
+        pane.passthrough.reset();
+        pane.passthrough_bytes.clearRetainingCapacity();
+        pane.passthrough_overflowed = false;
+        switch (reply) {
+            .captured => |content| if (content.len > 0) {
+                const encoded = try self.alloc.dupe(u8, content);
+                defer self.alloc.free(encoded);
+                pane.stream.nextSlice(control.decodeEscapedOutput(encoded));
+            } else {
+                pane.stream.nextSlice(pane.utf8_carry.slice());
+            },
+
+            // Output the capture covers, and so its carry, is part of the
+            // dropped sequence.
+            .dropped => |remainder| pane.pending_remainder = remainder,
+        }
+
+        // Output tmux sent after pausing the pane postdates the snapshot.
+        if (pane.replay_output) {
+            pane.nextOutput(pane.replay.items);
+            pane.replay.clearRetainingCapacity();
+            pane.replay_output = false;
+        }
+
+        pane.utf8_carry.clear();
+        pane.region_rows_baseline = t.region_rows_scrolled_out;
+        pane.phase = .live;
+        pane.resetPredictionLocked();
+
+        // tmux keeps the normal screen at the size it had when the program
+        // entered the alternate screen and resizes it when the program
+        // leaves. If that size differs from the pane's, the snapshot can't
+        // hold it as tmux will, so it's recaptured when the program leaves,
+        // or now if it left in the output after the snapshot.
+        const snapshot_alternate = pane.active_screen == .alternate;
+        const primary_stale = snapshot_alternate and
+            (pane.primary_stale or pane.saved_primary_rows != t.rows);
+        const left_alternate = snapshot_alternate and t.screens.active_key == .primary;
+        pane.primary_stale = primary_stale and !left_alternate;
+        if (primary_stale and left_alternate) {
+            pane.resize_stale = false;
+            pane.stale = true;
+        }
+
+        // The screens are tmux's; its history follows without holding the
+        // pane, unless the pane is to be recaptured anyway.
+        if (pane.recapture_screen_first) {
+            pane.recapture_screen_first = false;
+            if (!pane.stale and t.screens.active_key == .primary) try self.queueHistoryRefill(id, pane);
+        }
+        return true;
+    }
+
+    /// Apply a recapture's kept replies to the pane's locked terminal.
+    fn hydrateSnapshot(self: *Viewer, pane: *Pane, t: *Terminal) !void {
+        defer pane.snapshot.deinit(self.alloc);
+        const parts = &pane.snapshot.parts;
+        if (parts.get(.state)) |line| {
+            const data = output.parseFormatStructFinalRemainder(
+                Format.list_panes.Struct(),
+                line,
+                Format.list_panes.delim,
+            ) catch |err| {
+                log.info("failed to parse pane state line: {s}", .{line});
+                return err;
+            };
+            try self.hydratePaneState(pane, t, data);
+        } else {
+            // tmux answers the state query of every recapture. Without its
+            // answer the pane keeps its size and cursor, but what it showed
+            // still goes: replayed over, the history would show twice.
+            log.warn("a recapture had no pane state; clearing the pane anyway", .{});
+            clearForRecapture(pane, t);
+        }
+        if (parts.get(.history)) |content| try hydratePaneHistory(pane, t, content);
+        if (parts.get(.saved_visible)) |content| try hydratePaneSavedVisible(pane, t, content);
+        if (parts.get(.visible)) |content| try hydrateScreen(t, pane.active_screen, content);
+    }
+
+    const OutputResult = struct {
+        change: PaneChange,
+
+        /// The pane left the alternate screen after a resize, and its normal
+        /// screen must be recaptured.
+        recapture: bool = false,
+    };
+
+    fn receivedOutput(
+        self: *Viewer,
+        out: control.Notification.Output,
+    ) !?OutputResult {
+        if (self.resize_inflight) |*inflight| {
+            try inflight.output_panes.put(self.alloc, out.pane_id, {});
+        }
+
+        const entry = self.panes.getEntry(out.pane_id) orelse {
+            var carry = self.untracked_utf8.get(out.pane_id) orelse Utf8Carry{};
+            carry.update(out.data);
+            if (carry.len == 0) {
+                _ = self.untracked_utf8.swapRemove(out.pane_id);
+            } else {
+                try self.untracked_utf8.put(self.alloc, out.pane_id, carry);
+            }
+            return null;
+        };
+        const pane: *Pane = entry.value_ptr.*;
+        const data = control.decodeEscapedOutput(out.data);
+        return switch (pane.phase) {
+            .initial_hydrating, .refresh_pausing => hydrating: {
+                // A paused first hydration keeps what tmux sends after the
+                // pause for after the snapshot, as a paused recapture does.
+                if (pane.phase == .initial_hydrating and pane.replay_output) {
+                    try pane.replay.appendSlice(self.alloc, data);
+                } else {
+                    pane.utf8_carry.update(data);
+                }
+                break :hydrating null;
+            },
+            .refreshing => refreshing: {
+                if (pane.replay_output) {
+                    try pane.replay.appendSlice(self.alloc, data);
+                } else {
+                    pane.utf8_carry.update(data);
+                }
+                break :refreshing null;
+            },
+            .live => live: {
+                const owner = pane.terminal_owner;
+                owner.mutex.lockUncancelable(owner.terminal.io());
+                defer owner.mutex.unlock(owner.terminal.io());
+                pane.nextOutput(data);
+                pane.confirmPredictionLocked();
+                const left_alternate = pane.primary_stale and
+                    owner.terminal.screens.active_key == .primary;
+                if (left_alternate) {
+                    pane.primary_stale = false;
+                    pane.resize_stale = false;
+                    pane.stale = true;
+                }
+                break :live .{
+                    .change = pane.changeLocked(out.pane_id),
+                    .recapture = left_alternate,
+                };
+            },
+        };
+    }
+
+    const PaneGeometry = struct {
+        id: usize,
+        width: usize,
+        height: usize,
+    };
+
+    fn initLayout(
+        io: std.Io,
+        gpa_alloc: Allocator,
+        panes_old: *const PanesMap,
+        panes_new: *PanesMap,
+        layout: Layout,
+        max_scrollback: usize,
+        fresh: bool,
+        visible_pane: ?PaneGeometry,
+        visible_found: *bool,
+    ) !void {
+        switch (layout.content) {
+            // Nested layouts, continue going.
+            .horizontal, .vertical => |layouts| {
+                for (layouts) |l| {
+                    try initLayout(
+                        io,
+                        gpa_alloc,
+                        panes_old,
+                        panes_new,
+                        l,
+                        max_scrollback,
+                        fresh,
+                        visible_pane,
+                        visible_found,
+                    );
+                }
+            },
+
+            // A leaf! Initialize.
+            .pane => |id| pane: {
+                const geometry = if (visible_pane) |visible| geometry: {
+                    if (visible.id == id) {
+                        visible_found.* = true;
+                        break :geometry visible;
+                    }
+                    break :geometry PaneGeometry{
+                        .id = id,
+                        .width = layout.width,
+                        .height = layout.height,
+                    };
+                } else PaneGeometry{
+                    .id = id,
+                    .width = layout.width,
+                    .height = layout.height,
+                };
+                const cols = std.math.cast(
+                    size.CellCountInt,
+                    geometry.width,
+                ) orelse return error.InvalidPaneGeometry;
+                const rows = std.math.cast(
+                    size.CellCountInt,
+                    geometry.height,
+                ) orelse return error.InvalidPaneGeometry;
+                if (cols == 0 or rows == 0) return error.InvalidPaneGeometry;
+
+                const gop = try panes_new.getOrPut(gpa_alloc, id);
+                if (gop.found_existing) break :pane;
+                errdefer _ = panes_new.swapRemove(gop.key_ptr.*);
+
+                // If we already have this pane, it is already initialized
+                // so just copy it over. Only a layout tmux just sent changes
+                // its size. A live mirror keeps its size: either a resize
+                // this Viewer sent has already applied tmux's rows, or
+                // `reconcileGeometry` handles a resize from elsewhere. A
+                // snapshot in progress replaces the contents anyway.
+                if (panes_old.getEntry(id)) |entry| {
+                    const pane = entry.value_ptr.*;
+                    gop.value_ptr.* = pane;
+                    if (!fresh) break :pane;
+                    pane.layout_cols = cols;
+                    pane.layout_rows = rows;
+                    if (pane.phase != .live) {
+                        const terminal_owner = pane.terminal_owner;
+                        terminal_owner.mutex.lockUncancelable(terminal_owner.terminal.io());
+                        defer terminal_owner.mutex.unlock(terminal_owner.terminal.io());
+                        try terminal_owner.terminal.resize(gpa_alloc, .{ .cols = cols, .rows = rows, .cell_size_px = keptCellSize(&terminal_owner.terminal) });
+                        if (pane.active_screen == .alternate) pane.primary_stale = true;
+                    }
+                    break :pane;
+                }
+
+                const pane = try Pane.init(io, gpa_alloc, .{
+                    .cols = cols,
+                    .rows = rows,
+                    .max_scrollback_bytes = max_scrollback,
+                });
+                pane.layout_cols = cols;
+                pane.layout_rows = rows;
+                gop.value_ptr.* = pane;
+            },
+        }
+    }
+
+    /// History, saved and current screens, and pending output.
+    const hydration_command_capacity = 4;
+
+    /// Build the canonical snapshot sequence used by both first hydration and
+    /// in-place refresh. The pane-state command is shared across new panes and
+    /// is prepended separately by each caller.
+    fn paneHydrationCommands(
+        self: *const Viewer,
+        pane_id: usize,
+        pane: *const Pane,
+        storage: []Command,
+    ) []const Command {
+        assert(storage.len >= hydration_command_capacity);
+        var len: usize = 0;
+        const history_line_limit = pane.history_line_limit orelse
+            self.options.history_line_limit;
+        // A screen-first recapture keeps the pane's history; tmux's follows.
+        if (!pane.recapture_screen_first and
+            (history_line_limit == null or history_line_limit.? > 0))
+        {
+            storage[len] = .{ .pane_history = .{
+                .id = pane_id,
+                .line_limit = history_line_limit,
+            } };
+            len += 1;
+        }
+        const screen: Command.CaptureScreen = .{
+            .id = pane_id,
+            .styled = !pane.plain_screens,
+        };
+        storage[len] = .{ .pane_saved_visible = screen };
+        len += 1;
+        storage[len] = .{ .pane_visible = screen };
+        len += 1;
+        storage[len] = .{ .pane_pending = pane_id };
+        len += 1;
+        return storage[0..len];
+    }
+
+    /// Hydrate `pane_ids`, each held in `panes`. On tmux 3.2 or later each
+    /// pane is first paused, in one command group, and its captures follow
+    /// once every pause has replied (`hydratePausedPanes`): tmux 3.8 can
+    /// send a pane's output newer than a capture before the capture's reply
+    /// while a non-control client is attached, and a pane paused before its
+    /// capture sends nothing until it's continued after it. Older tmux gets
+    /// the captures at once. Nothing is queued if allocation fails.
+    fn queueHydrationGroup(
+        self: *Viewer,
+        panes: *const PanesMap,
+        pane_ids: []const usize,
+    ) Allocator.Error!void {
+        if (pane_ids.len == 0) return;
+        if (!self.options.pause_before_hydration or !self.supportsPanePause()) {
+            return self.queueHydrationCaptures(panes, pane_ids, false);
+        }
+        try self.command_queue.ensureUnusedCapacity(self.alloc, pane_ids.len);
+        for (pane_ids, 0..) |pane_id, index| {
+            const pane = panes.get(pane_id).?;
+            pane.hydration_pausing = true;
+            pane.hydration_paused = false;
+            self.command_queue.appendAssumeCapacity(.{
+                .command = .{ .pane_pause = pane_id },
+                .group_end = index + 1 == pane_ids.len,
+            });
+        }
+    }
+
+    /// Once no first hydration waits for a pause reply, sends the captures
+    /// of the panes tmux paused, shown panes first, each continued after
+    /// them in the same group. The continues must stay last: output tmux
+    /// sends after one then comes after the group's replies, when the pane
+    /// is live, or before the pending reply, which replays it.
+    fn hydratePausedPanes(self: *Viewer) Allocator.Error!void {
+        var paused: std.ArrayList(usize) = .empty;
+        defer paused.deinit(self.alloc);
+        for (self.panes.keys(), self.panes.values()) |pane_id, pane| {
+            if (pane.hydration_pausing) return;
+            if (pane.hydration_paused) try paused.append(self.alloc, pane_id);
+        }
+        if (paused.items.len == 0) return;
+        shownPanesFirst(self.windows.items, paused.items);
+        try self.queueHydrationCaptures(&self.panes, paused.items, true);
+        for (paused.items) |pane_id| self.panes.get(pane_id).?.hydration_paused = false;
+    }
+
+    /// Queue one command group hydrating `pane_ids`, each held in `panes`:
+    /// the shared pane state, then each pane's captures, then with
+    /// `continue_panes` each pane's continue. Nothing is queued if
+    /// allocation fails.
+    fn queueHydrationCaptures(
+        self: *Viewer,
+        panes: *const PanesMap,
+        pane_ids: []const usize,
+        continue_panes: bool,
+    ) Allocator.Error!void {
+        if (pane_ids.len == 0) return;
+        const continues: usize = if (continue_panes) pane_ids.len else 0;
+        try self.command_queue.ensureUnusedCapacity(
+            self.alloc,
+            1 + hydration_command_capacity * pane_ids.len + continues,
+        );
+        self.command_queue.appendAssumeCapacity(.{
+            .command = .pane_state,
+            .group_end = false,
+        });
+        for (pane_ids, 0..) |pane_id, pane_index| {
+            var storage: [hydration_command_capacity]Command = undefined;
+            const hydration = self.paneHydrationCommands(
+                pane_id,
+                panes.get(pane_id).?,
+                &storage,
+            );
+            for (hydration, 0..) |command, command_index| {
+                self.command_queue.appendAssumeCapacity(.{
+                    .command = command,
+                    .group_end = continues == 0 and pane_index + 1 == pane_ids.len and
+                        command_index + 1 == hydration.len,
+                });
+            }
+        }
+        for (0..continues) |index| {
+            self.command_queue.appendAssumeCapacity(.{
+                .command = .{ .pane_continue = pane_ids[index] },
+                .group_end = index + 1 == continues,
+            });
+        }
+    }
+
+    /// tmux refused one of a pane's first-hydration captures, or skipped it
+    /// after refusing an earlier command of the group. A pane topology
+    /// already removed needs nothing; the others wait for tmux to list the
+    /// session's panes.
+    fn hydrationNotRun(self: *Viewer, pane_id: usize, refused: bool) Allocator.Error!void {
+        const pane = self.panes.get(pane_id) orelse return self.hydratePausedPanes();
+        if (pane.hydration_pausing) {
+            // The other panes paused with it go on without it.
+            pane.hydration_pausing = false;
+            try self.hydratePausedPanes();
+        }
+        if (refused) pane.hydration_refusals +|= 1;
+        pane.awaiting_recheck = true;
+        if (self.hydration_recheck_queued) return;
+        try self.queueCommands(&.{.hydration_recheck});
+        self.hydration_recheck_queued = true;
+    }
+
+    /// Hydrate again the panes of a refused group that tmux still lists. A
+    /// pane it doesn't list closed, and topology removes it.
+    fn receivedHydrationRecheck(self: *Viewer, content: []const u8) !void {
+        self.hydration_recheck_queued = false;
+
+        var listed: std.AutoArrayHashMapUnmanaged(usize, void) = .empty;
+        defer listed.deinit(self.alloc);
+        var lines = std.mem.splitScalar(u8, content, '\n');
+        while (lines.next()) |line_raw| {
+            const line = std.mem.trimEnd(u8, line_raw, "\r");
+            if (line.len == 0) continue;
+            if (line[0] != '%') return error.InvalidPaneId;
+            const id = std.fmt.parseInt(usize, line[1..], 10) catch
+                return error.InvalidPaneId;
+            try listed.put(self.alloc, id, {});
+        }
+
+        var retry: std.ArrayList(usize) = .empty;
+        defer retry.deinit(self.alloc);
+        var it = self.panes.iterator();
+        while (it.next()) |kv| {
+            const pane = kv.value_ptr.*;
+            if (!pane.awaiting_recheck) continue;
+            if (!listed.contains(kv.key_ptr.*)) continue;
+            if (pane.hydration_refusals >= 2) return error.HydrationFailed;
+            try retry.append(self.alloc, kv.key_ptr.*);
+        }
+        try self.queueHydrationGroup(&self.panes, retry.items);
+        for (retry.items) |id| self.panes.get(id).?.awaiting_recheck = false;
+    }
+
+    /// Enters the command queue state from any other state, queueing and
+    /// emitting every complete command group.
+    fn enterCommandQueue(
+        self: *Viewer,
+        arena_alloc: Allocator,
+        commands: []const Command,
+    ) (Allocator.Error || std.Io.Writer.Error)![]const Action {
+        assert(self.state != .command_queue);
+        assert(commands.len > 0);
+
+        try self.queueCommands(commands);
+
+        // Move into the command queue state
+        self.state = .command_queue;
+
+        var actions: std.ArrayList(Action) = .empty;
+        try self.appendQueuedCommandActionsWithAllocator(&actions, arena_alloc);
+        return actions.items;
+    }
+
+    /// Queue multiple independent commands. A caller must finish its current
+    /// input by calling `appendQueuedCommandActions` so newly complete groups
+    /// are emitted immediately.
+    fn queueCommands(
+        self: *Viewer,
+        commands: []const Command,
+    ) Allocator.Error!void {
+        try self.command_queue.ensureUnusedCapacity(
+            self.alloc,
+            commands.len,
+        );
+        for (commands) |command| {
+            self.command_queue.appendAssumeCapacity(.{
+                .command = command,
+                .group_end = true,
+            });
+        }
+    }
+
+    /// Format and emit every complete group that has not already been sent.
+    fn appendQueuedCommandActions(
+        self: *Viewer,
+        actions: *std.ArrayList(Action),
+    ) (Allocator.Error || std.Io.Writer.Error)!void {
+        var arena = self.action_arena.promote(self.alloc);
+        defer self.action_arena = arena.state;
+        try self.appendQueuedCommandActionsWithAllocator(actions, arena.allocator());
+    }
+
+    fn appendQueuedCommandActionsWithAllocator(
+        self: *Viewer,
+        actions: *std.ArrayList(Action),
+        arena_alloc: Allocator,
+    ) (Allocator.Error || std.Io.Writer.Error)!void {
+        assert(self.sent_command_count <= self.command_queue.len());
+        var it = self.command_queue.iterator(.forward);
+        it.seekBy(@intCast(self.sent_command_count));
+
+        while (it.idx < self.command_queue.len()) {
+            var members: std.ArrayList([]const u8) = .empty;
+            var command_count: usize = 0;
+            var ended_group = false;
+            while (it.next()) |queued| {
+                var builder: std.Io.Writer.Allocating = .init(arena_alloc);
+                try queued.command.formatCommand(&builder.writer);
+                const member = builder.writer.buffered();
+                assert(member.len > 0);
+                assert(std.mem.indexOfAny(u8, member, "\r\n") == null);
+                try members.append(arena_alloc, member);
+                command_count += 1;
+                if (queued.group_end) {
+                    ended_group = true;
+                    break;
+                }
+            }
+
+            assert(members.items.len > 0);
+            assert(ended_group);
+
+            // The sent watermark advances only after both the borrowed group
+            // and its action have been built successfully.
+            try actions.append(arena_alloc, .{ .command = .{
+                .members = members.items,
+            } });
+            self.sent_command_count += command_count;
+        }
+    }
+
+    /// Helper to return a single action. The input action may use the arena
+    /// for allocated memory; this will not touch the arena.
+    fn singleAction(self: *Viewer, action: Action) []const Action {
+        // Make our single action slice.
+        self.action_single[0] = action;
+        return &self.action_single;
+    }
+
+    fn defunct(self: *Viewer) []const Action {
+        return self.defunctWith(.client_failure);
+    }
+
+    fn defunctWith(
+        self: *Viewer,
+        reason: ExitReason,
+    ) []const Action {
+        self.state = .defunct;
+        return self.singleAction(.{ .exit = reason });
+    }
+};
+
+const State = enum {
+    /// We start in this state just after receiving the initial
+    /// DCS 1000p opening sequence. We wait for an initial
+    /// begin/end block that is guaranteed to be sent by tmux for
+    /// the initial control mode command. (See tmux server-client.c
+    /// where control mode starts).
+    startup_block,
+
+    /// After receiving the initial block, we wait for a session-changed
+    /// notification to record the initial session ID.
+    startup_session,
+
+    /// Tmux has closed the control mode connection
+    defunct,
+
+    /// We're sitting on the command queue waiting for command output
+    /// in the order provided in the `command_queue` field. This field
+    /// isn't part of the state because it can be queued at any state.
+    ///
+    /// Precondition: if self.command_queue.len > 0, then the first
+    /// command in the queue has already been sent to tmux (via a
+    /// `command` Action). The next output is assumed to be the result
+    /// of this command.
+    ///
+    /// To satisfy the above, any transitions INTO this state should
+    /// send a command Action for the first command in the queue.
+    command_queue,
+};
+
+const QueuedCommand = struct {
+    command: Command,
+    group_end: bool,
+    refresh_pane_id: ?usize = null,
+};
+
+const Command = union(enum) {
+    /// List all windows so we can sync our window state.
+    list_windows,
+
+    /// Capture history for the given pane ID.
+    pane_history: CaptureHistory,
+
+    /// Capture the primary screen saved behind an active alternate screen.
+    pane_saved_visible: CaptureScreen,
+
+    /// Capture the current visible area for the given pane ID.
+    pane_visible: CaptureScreen,
+
+    /// Capture output queued while the pane snapshots were taken.
+    pane_pending: usize,
+
+    /// Capture the pane terminal state as best we can. The pane ID(s)
+    /// are part of the output so we can map it back to our panes.
+    pane_state,
+
+    /// Capture authoritative state for one in-place pane refresh. A targeted
+    /// display-message returns only this pane, keeping the response small and
+    /// binding its geometry to this group without enumerating siblings.
+    pane_refresh_state: usize,
+
+    /// Refresh pane labels for one window without touching terminal state.
+    pane_metadata: usize,
+
+    /// Get the tmux server version.
+    tmux_version,
+
+    /// Have tmux pause panes the client falls this many seconds behind on
+    /// (`pause-after`): `Viewer.pause_after_s`, or while a kitty upload is
+    /// open `Viewer.upload_pause_after_s`.
+    flow_control: u16,
+
+    /// Report the initial control-client grid before querying topology.
+    client_size: Viewer.ClientSize,
+
+    /// A client resize Remux applies itself: every pane sampled before and
+    /// after `refresh-client -C` in one command line, which tmux runs without
+    /// parsing pane output in between.
+    resize_sample_before,
+    resize_client: Viewer.ClientSize,
+    resize_sample_after,
+
+    /// The screen of a pane that a client resize narrows and widens again,
+    /// captured after its after sample.
+    resize_screen: CaptureScreen,
+
+    /// Stop and resume tmux's output for one pane around a recapture, so
+    /// output the snapshot already contains is never applied again.
+    pane_pause: usize,
+    pane_continue: usize,
+
+    /// List the session's panes after tmux refused a hydration, to tell the
+    /// refused panes that still exist from the ones that closed.
+    hydration_recheck,
+
+    /// User command. This is a command provided by the user. Since
+    /// this is user provided, we can't be sure what it is.
+    user: []const u8,
+
+    const CaptureHistory = struct {
+        id: usize,
+        line_limit: ?usize,
+
+        /// tmux's history alone, without a pause, after a screen-first
+        /// recapture: it replaces the live pane's history, not a snapshot's.
+        refill: bool = false,
+    };
+
+    const CaptureScreen = struct {
+        id: usize,
+
+        /// With the cells' styles. A screen whose styled reply was too
+        /// large is captured again without them.
+        styled: bool,
+    };
+
+    pub fn deinit(self: Command, alloc: Allocator) void {
+        return switch (self) {
+            .list_windows,
+            .pane_history,
+            .pane_saved_visible,
+            .pane_visible,
+            .pane_pending,
+            .pane_state,
+            .pane_refresh_state,
+            .pane_metadata,
+            .tmux_version,
+            .flow_control,
+            .client_size,
+            .resize_sample_before,
+            .resize_client,
+            .resize_sample_after,
+            .resize_screen,
+            .pane_pause,
+            .pane_continue,
+            .hydration_recheck,
+            => {},
+            .user => |v| alloc.free(v),
+        };
+    }
+
+    /// The pane whose first hydration this capture is part of.
+    fn hydrationPane(self: Command) ?usize {
+        return switch (self) {
+            .pane_history => |capture| capture.id,
+            .pane_saved_visible, .pane_visible => |capture| capture.id,
+            .pane_pending => |id| id,
+            // A recapture's pause has its refresh pane and never gets here.
+            .pane_pause => |id| id,
+            else => null,
+        };
+    }
+
+    fn isHydration(self: Command) bool {
+        return switch (self) {
+            .pane_state,
+            .pane_refresh_state,
+            .pane_history,
+            .pane_saved_visible,
+            .pane_visible,
+            .pane_pending,
+            .pane_pause,
+            .pane_continue,
+            => true,
+            .list_windows,
+            .pane_metadata,
+            .tmux_version,
+            .flow_control,
+            .client_size,
+            .resize_sample_before,
+            .resize_client,
+            .resize_sample_after,
+            .resize_screen,
+            .hydration_recheck,
+            .user,
+            => false,
+        };
+    }
+
+    /// Format one command member without transport framing.
+    pub fn formatCommand(
+        self: Command,
+        writer: *std.Io.Writer,
+    ) std.Io.Writer.Error!void {
+        switch (self) {
+            .list_windows => try writer.writeAll(std.fmt.comptimePrint(
+                "list-windows -F '{s}'",
+                .{comptime Format.list_windows.comptimeFormat()},
+            )),
+
+            .pane_history => |capture| {
+                // -S - starts at the oldest retained row. A negative number
+                // requests at most that many rows before the visible area.
+                if (capture.line_limit) |limit| {
+                    assert(limit > 0);
+                    try writer.print(
+                        "capture-pane -p -e -N -q -S -{d} -E -1 -t %{d}",
+                        .{ limit, capture.id },
+                    );
+                } else {
+                    try writer.print(
+                        "capture-pane -p -e -N -q -S - -E -1 -t %{d}",
+                        .{capture.id},
+                    );
+                }
+            },
+
+            .pane_saved_visible => |capture| try writer.print(
+                // -p = output to stdout instead of buffer
+                // -e = output escape sequences for SGR
+                // -N = preserve trailing cells and their styles
+                // -a = capture the saved primary screen behind alternate
+                // -q = return empty if no saved screen exists
+                "capture-pane -p{s} -N -a -q -t %{d}",
+                .{ if (capture.styled) " -e" else "", capture.id },
+            ),
+
+            .pane_visible, .resize_screen => |capture| try writer.print(
+                // -N preserves styled trailing cells in the current grid.
+                "capture-pane -p{s} -N -q -t %{d}",
+                .{ if (capture.styled) " -e" else "", capture.id },
+            ),
+
+            .pane_pending => |id| try writer.print(
+                // -P = pending output not yet written to the pane
+                // -C = octal-escape non-printable bytes
+                "capture-pane -p -P -C -t %{d}",
+                .{id},
+            ),
+
+            .pane_state => try writer.writeAll(std.fmt.comptimePrint(
+                "list-panes -s -F '{s}'",
+                .{comptime Format.list_panes.comptimeFormat()},
+            )),
+
+            .pane_refresh_state => |id| try writer.print(
+                "display-message -p -t %{d} -F '{s}'",
+                .{ id, comptime Format.list_panes.comptimeFormat() },
+            ),
+
+            .pane_metadata => |window_id| try writer.print(
+                "list-panes -t @{d} -F '{s}'",
+                .{ window_id, comptime Format.pane_metadata.comptimeFormat() },
+            ),
+
+            .tmux_version => try writer.writeAll(std.fmt.comptimePrint(
+                "display-message -p '{s}'",
+                .{comptime Format.tmux_version.comptimeFormat()},
+            )),
+
+            .flow_control => |age| try writer.print("refresh-client -f pause-after={d}", .{age}),
+
+            .client_size, .resize_client => |client_size| try writer.print(
+                "refresh-client -C {d}x{d}",
+                .{ client_size.columns, client_size.rows },
+            ),
+
+            .resize_sample_before, .resize_sample_after => try writer.writeAll(std.fmt.comptimePrint(
+                "list-panes -s -F '{s}'",
+                .{Format.resize_sample_format},
+            )),
+
+            .pane_pause => |id| try writer.print("refresh-client -A '%{d}:pause'", .{id}),
+
+            .pane_continue => |id| try writer.print("refresh-client -A '%{d}:continue'", .{id}),
+
+            .hydration_recheck => try writer.writeAll("list-panes -s -F '#{pane_id}'"),
+
+            .user => |v| try writer.writeAll(v),
+        }
+    }
+};
+
+/// Format strings used for commands in our viewer.
+/// The one key `bytes` encodes, for the predictor. More than one key in a
+/// write (a paste burst, a bracketed paste, dictated text) is `.other`, so
+/// pasted text is never guessed. Null for no bytes.
+fn predictionKey(bytes: []const u8) ?predict.Key {
+    if (bytes.len == 0) return null;
+    if (bytes.len == 1) return switch (bytes[0]) {
+        0x7f, 0x08 => .backspace,
+        0x20...0x7e => .{ .char = bytes[0] },
+        else => .other,
+    };
+    if (std.mem.eql(u8, bytes, "\x1b[D") or std.mem.eql(u8, bytes, "\x1bOD")) return .left;
+    if (std.mem.eql(u8, bytes, "\x1b[C") or std.mem.eql(u8, bytes, "\x1bOC")) return .right;
+    const len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return .other;
+    if (len != bytes.len) return .other;
+    const cp = std.unicode.utf8Decode(bytes) catch return .other;
+    return .{ .char = cp };
+}
+
+const Format = struct {
+    /// The variables included in this format, in order.
+    vars: []const output.Variable,
+
+    /// The delimiter to use between variables. Formats whose final field may
+    /// contain it must use the final-remainder parser.
+    delim: u8,
+
+    const list_panes: Format = .{
+        .delim = ';',
+        .vars = &.{
+            .pane_id,
+            .pane_width,
+            .pane_height,
+            // Cursor position & appearance
+            .cursor_x,
+            .cursor_y,
+            .cursor_flag,
+            .cursor_shape,
+            .cursor_colour,
+            .cursor_blinking,
+            // Alternate screen
+            .alternate_on,
+            .alternate_saved_x,
+            .alternate_saved_y,
+            // Terminal modes
+            .insert_flag,
+            .wrap_flag,
+            .keypad_flag,
+            .keypad_cursor_flag,
+            .origin_flag,
+            // Mouse modes
+            .mouse_all_flag,
+            .mouse_button_flag,
+            .mouse_standard_flag,
+            .mouse_utf8_flag,
+            .mouse_sgr_flag,
+            .history_size,
+            // Scroll region
+            .scroll_region_upper,
+            .scroll_region_lower,
+            // Tab stops
+            .pane_tabs,
+            .pane_current_command,
+            .pane_current_path,
+        },
+    };
+
+    const pane_metadata: Format = .{
+        .delim = ';',
+        .vars = &.{
+            .pane_id,
+            .pane_current_command,
+            .pane_current_path,
+        },
+    };
+
+    const resize_sample: Format = .{
+        .delim = ';',
+        .vars = &.{
+            .pane_id,
+            .pane_width,
+            .pane_height,
+            .cursor_x,
+            .cursor_y,
+            .history_size,
+            .alternate_on,
+            .window_layout,
+            .window_visible_layout,
+        },
+    };
+
+    /// The `resize_sample` fields, sent on every resize for every pane in
+    /// the session. A window's layout is needed once, and its visible
+    /// layout only while it's zoomed, so tmux prints them only for the
+    /// window's top-left pane and its zoomed (active) pane and leaves both
+    /// fields empty elsewhere.
+    const resize_sample_format = format: {
+        const pane_fields: Format = .{
+            .delim = ';',
+            .vars = resize_sample.vars[0 .. resize_sample.vars.len - 2],
+        };
+        break :format pane_fields.comptimeFormat() ++
+            ";#{?#{||:#{&&:#{window_zoomed_flag},#{pane_active}},#{&&:#{pane_at_top},#{pane_at_left}}}," ++
+            "#{window_layout};#{?window_zoomed_flag,#{window_visible_layout},},;}";
+    };
+
+    const list_windows: Format = .{
+        .delim = ' ',
+        .vars = &.{
+            .session_id,
+            .window_id,
+            .window_active,
+            .pane_id,
+            .window_width,
+            .window_height,
+            .window_layout,
+            .window_visible_layout,
+            .window_name,
+        },
+    };
+
+    const list_windows_prefix: Format = .{
+        .delim = ' ',
+        .vars = Format.list_windows.vars[0 .. Format.list_windows.vars.len - 1],
+    };
+
+    const tmux_version: Format = .{
+        .delim = ' ',
+        .vars = &.{.version},
+    };
+
+    /// The format string, available at comptime.
+    pub fn comptimeFormat(comptime self: Format) []const u8 {
+        return output.comptimeFormat(self.vars, self.delim);
+    }
+
+    /// The struct that can contain the parsed output.
+    pub fn Struct(comptime self: Format) type {
+        return output.FormatStruct(self.vars);
+    }
+};
+
+fn testClientBlock(data: []const u8) control.Notification.Block {
+    return .{
+        .data = data,
+        .meta = .{ .time = 0, .number = 0, .flags = 1 },
+    };
+}
+
+const TestPaneState = struct {
+    pane_id: usize = 1,
+    pane_current_command: []const u8 = "zsh",
+    pane_current_path: []const u8 = "/Users/test/project",
+    cursor_y: usize = 0,
+    alternate_on: bool = false,
+    mouse_all: bool = false,
+    mouse_button: bool = false,
+    mouse_standard: bool = false,
+    mouse_utf8: bool = false,
+    mouse_sgr: bool = false,
+    scroll_region_upper: usize = 0,
+    scroll_region_lower: usize = 2,
+};
+
+fn testPaneState(
+    buffer: []u8,
+    state: TestPaneState,
+) std.fmt.BufPrintError![]const u8 {
+    return std.fmt.bufPrint(
+        buffer,
+        "%{d};10;3;0;{d};1;block;;0;{d};4294967295;4294967295;" ++
+            "0;1;0;0;0;{d};{d};{d};{d};{d};0;{d};{d};;{s};{s}",
+        .{
+            state.pane_id,
+            state.cursor_y,
+            @intFromBool(state.alternate_on),
+            @intFromBool(state.mouse_all),
+            @intFromBool(state.mouse_button),
+            @intFromBool(state.mouse_standard),
+            @intFromBool(state.mouse_utf8),
+            @intFromBool(state.mouse_sgr),
+            state.scroll_region_upper,
+            state.scroll_region_lower,
+            state.pane_current_command,
+            state.pane_current_path,
+        },
+    );
+}
+
+fn addTestPane(viewer: *Viewer) Allocator.Error!*Viewer.Pane {
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{
+        .cols = 10,
+        .rows = 3,
+    });
+    errdefer pane.deinit(testing.allocator);
+    try viewer.panes.put(testing.allocator, 1, pane);
+    return pane;
+}
+
+const TestStep = struct {
+    input: Viewer.Input,
+    contains_tags: []const std.meta.Tag(Viewer.Action) = &.{},
+    contains_command: []const u8 = "",
+    check: ?*const fn (viewer: *Viewer, []const Viewer.Action) anyerror!void = null,
+    check_command: ?*const fn (viewer: *Viewer, []const u8) anyerror!void = null,
+
+    fn run(self: TestStep, viewer: *Viewer) !void {
+        const actions = viewer.next(self.input);
+
+        // Member text is unframed; the group writer owns separators and the
+        // single transport newline.
+        for (actions) |action| {
+            if (action == .command) {
+                for (action.command.members) |member| {
+                    try testing.expect(member.len > 0);
+                    try testing.expect(std.mem.indexOfAny(u8, member, "\r\n") == null);
+                }
+                var serialized: std.Io.Writer.Allocating = .init(testing.allocator);
+                defer serialized.deinit();
+                try action.command.write(&serialized.writer);
+                try testing.expect(std.mem.endsWith(
+                    u8,
+                    serialized.writer.buffered(),
+                    "\n",
+                ));
+            }
+        }
+
+        for (self.contains_tags) |tag| {
+            var found = false;
+            for (actions) |action| {
+                if (action == tag) {
+                    found = true;
+                    break;
+                }
+            }
+            try testing.expect(found);
+        }
+
+        if (self.contains_command.len > 0) {
+            var found = false;
+            for (actions) |action| {
+                if (action == .command and
+                    std.mem.startsWith(
+                        u8,
+                        action.command.members[0],
+                        self.contains_command,
+                    ))
+                {
+                    found = true;
+                    break;
+                }
+            }
+            try testing.expect(found);
+        }
+
+        if (self.check) |check_fn| {
+            try check_fn(viewer, actions);
+        }
+
+        if (self.check_command) |check_fn| {
+            var found = false;
+            for (actions) |action| {
+                if (action == .command) {
+                    found = true;
+                    var serialized: std.Io.Writer.Allocating = .init(testing.allocator);
+                    defer serialized.deinit();
+                    try action.command.write(&serialized.writer);
+                    try check_fn(viewer, serialized.writer.buffered());
+                }
+            }
+            try testing.expect(found);
+        }
+    }
+};
+
+/// A helper to run a series of test steps against a viewer and assert
+/// that the expected actions are produced.
+///
+/// I'm generally not a fan of these types of abstracted tests because
+/// it makes diagnosing failures harder, but being able to construct
+/// simulated tmux inputs and verify outputs is going to be extremely
+/// important since the tmux control mode protocol is very complex and
+/// fragile.
+fn testViewer(viewer: *Viewer, steps: []const TestStep) !void {
+    for (steps, 0..) |step, i| {
+        step.run(viewer) catch |err| {
+            log.warn("testViewer step failed i={} step={}", .{ i, step });
+            return err;
+        };
+    }
+}
+
+test "retained terminal outlives concurrent pane removal" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{
+        .cols = 10,
+        .rows = 2,
+    });
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+
+    const Context = struct {
+        terminal: *SharedTerminal,
+        locked: std.Io.Event = .unset,
+        proceed: std.Io.Event = .unset,
+        done: std.Io.Event = .unset,
+        observed_cols: size.CellCountInt = 0,
+
+        fn run(self: *@This()) void {
+            self.terminal.mutex.lockUncancelable(self.terminal.terminal.io());
+            self.locked.set(testing.io);
+            self.proceed.waitUncancelable(testing.io);
+            self.observed_cols = self.terminal.terminal.cols;
+            self.terminal.mutex.unlock(self.terminal.terminal.io());
+            self.terminal.release();
+            self.done.set(testing.io);
+        }
+    };
+    var context: Context = .{ .terminal = pane.retainTerminal() };
+    const thread = std.Thread.spawn(.{}, Context.run, .{&context}) catch |err| {
+        context.terminal.release();
+        return err;
+    };
+    defer {
+        context.proceed.set(testing.io);
+        thread.join();
+    }
+
+    try context.locked.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
+    try viewer.syncLayouts(&.{}, .all);
+    try testing.expectEqual(0, viewer.panes.count());
+    context.proceed.set(testing.io);
+    try context.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
+    try testing.expectEqual(10, context.observed_cols);
+}
+
+/// Start a viewer, answer its version query with `version`, and return the
+/// commands the version reply sends.
+fn testStartupCommands(viewer: *Viewer, version: []const u8, out: *std.ArrayList(u8)) !void {
+    _ = viewer.next(.handshake_ok);
+    _ = viewer.next(.{ .tmux = .{ .session_changed = .{ .id = 1, .name = "s" } } });
+    const actions = viewer.next(.{ .tmux = .{ .block_end = testClientBlock(version) } });
+    for (actions) |action| if (action == .command) {
+        for (action.command.members) |member| {
+            try out.appendSlice(testing.allocator, member);
+            try out.append(testing.allocator, '\n');
+        }
+    };
+}
+
+test "viewer sends pause-after on tmux 3.2" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    var sent: std.ArrayList(u8) = .empty;
+    defer sent.deinit(testing.allocator);
+
+    try testStartupCommands(&viewer, "3.2a", &sent);
+    try testing.expect(std.mem.containsAtLeast(u8, sent.items, 1, "refresh-client -f pause-after=10"));
+}
+
+test "viewer omits pause-after on tmux 3.1" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    var sent: std.ArrayList(u8) = .empty;
+    defer sent.deinit(testing.allocator);
+
+    try testStartupCommands(&viewer, "3.1c", &sent);
+    try testing.expect(!std.mem.containsAtLeast(u8, sent.items, 1, "pause-after"));
+
+    // A stray flow-control notification is ignored.
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .pause = 1 } }).len);
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .@"continue" = 1 } }).len);
+    try testing.expect(viewer.state != .defunct);
+}
+
+test "viewer tracks flow control pause and continue" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try addTestPane(&viewer);
+    pane.phase = .live;
+
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .pause = 1 } }).len);
+    try testing.expect(pane.flow_paused);
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .@"continue" = 1 } }).len);
+    try testing.expect(!pane.flow_paused);
+
+    // Unknown panes are ignored.
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .pause = 99 } }).len);
+    try testing.expect(viewer.state != .defunct);
+}
+
+test "viewer routes extended output like output" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try addTestPane(&viewer);
+    pane.phase = .live;
+
+    var data = "x".*;
+    const actions = viewer.next(.{ .tmux = .{ .extended_output = .{
+        .pane_id = 1,
+        .age_ms = 10,
+        .data = &data,
+    } } });
+    try testing.expectEqual(1, actions.len);
+    try testing.expectEqual(1, actions[0].pane_changed.pane_id);
+    const active = try pane.terminal_owner.terminal.screens.active.dumpStringAlloc(
+        testing.allocator,
+        .{ .active = .{} },
+    );
+    defer testing.allocator.free(active);
+    try testing.expectEqualStrings("x", active);
+}
+
+test "viewer survives a refused pause-after" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    var sent: std.ArrayList(u8) = .empty;
+    defer sent.deinit(testing.allocator);
+
+    try testStartupCommands(&viewer, "3.5a", &sent);
+    _ = viewer.next(.{ .tmux = .{ .block_end = testClientBlock(
+        "$1 @0 1 %0 83 44 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] shell",
+    ) } });
+    try testing.expect(viewer.command_queue.first().?.command == .flow_control);
+    _ = viewer.next(.{ .tmux = .{ .block_err = testClientBlock("unknown flag -f") } });
+    try testing.expect(viewer.state != .defunct);
+}
+
+/// A 3.5 viewer with window 1 (pane 1) shown and window 2 (pane 2) hidden.
+fn testFlowViewer(viewer: *Viewer) !void {
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    try viewer.windows.append(testing.allocator, try testResizeWindow(1, "9ede,20x10,0,0,1", true));
+    try viewer.windows.append(testing.allocator, try testResizeWindow(2, "9edf,20x10,0,0,2", false));
+    _ = try testResizePane(viewer, 1, 10, "shown");
+    _ = try testResizePane(viewer, 2, 10, "hidden");
+}
+
+/// The index of the action whose command group holds `member`.
+fn testCommandIndex(actions: []const Viewer.Action, member: []const u8) ?usize {
+    for (actions, 0..) |action, i| switch (action) {
+        .command => |group| for (group.members) |m| {
+            if (std.mem.eql(u8, m, member)) return i;
+        },
+        else => {},
+    };
+    return null;
+}
+
+test "paused hidden pane is recaptured when shown" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const hidden = viewer.panes.get(2).?;
+
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .pause = 2 } }).len);
+    try testing.expect(hidden.flow_paused and hidden.stale);
+
+    const switched = testSelectWindow(&viewer, 2);
+    const resumed = testCommandIndex(switched, "refresh-client -A '%2:continue'").?;
+    const paused = testCommandIndex(switched, "refresh-client -A '%2:pause'").?;
+    try testing.expect(resumed < paused);
+    try testing.expect(!hidden.flow_paused);
+    try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, hidden.phase);
+    try testing.expectEqual(0, hidden.replay.items.len);
+    try testing.expect(viewer.state != .defunct);
+
+    // The continue's reply is nothing to apply; the recapture proceeds.
+    _ = testComplete(&viewer, "");
+    const captures = testComplete(&viewer, "");
+    try testing.expect(testCommandWith(captures, "refresh-client -A '%2:continue'") != null);
+    try testing.expectEqual(Viewer.Pane.Phase.refreshing, hidden.phase);
+}
+
+test "hidden pane stays paused" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const hidden = viewer.panes.get(2).?;
+
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .pause = 2 } }).len);
+    testOutput(&viewer, 1, "more");
+    try testing.expectEqual(0, viewer.command_queue.len());
+    try testing.expect(hidden.flow_paused);
+    try testing.expectEqual(Viewer.Pane.Phase.live, hidden.phase);
+}
+
+test "paused shown pane is recaptured now" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const shown = viewer.panes.get(1).?;
+
+    const actions = viewer.next(.{ .tmux = .{ .pause = 1 } });
+    const resumed = testCommandIndex(actions, "refresh-client -A '%1:continue'").?;
+    const paused = testCommandIndex(actions, "refresh-client -A '%1:pause'").?;
+    try testing.expect(resumed < paused);
+    try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, shown.phase);
+
+    // The recapture's own pause is reported too, and changes nothing.
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .pause = 1 } }).len);
+    try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, shown.phase);
+}
+
+test "overflowed output on a shown pane recaptures it" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const shown = viewer.panes.get(1).?;
+
+    const actions = viewer.next(.{ .tmux = .{ .output_overflow = .{
+        .pane_id = 1,
+        .bytes = 2 * 1024 * 1024,
+    } } });
+    try testing.expect(testCommandWith(actions, "refresh-client -A '%1:pause'") != null);
+    try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, shown.phase);
+    try testing.expect(!shown.flow_paused);
+    try testing.expect(viewer.state != .defunct);
+
+    // Another while recapturing asks for nothing more.
+    const queued = viewer.command_queue.len();
+    try expectNoCommand(viewer.next(.{ .tmux = .{ .output_overflow = .{
+        .pane_id = 1,
+        .bytes = 10,
+    } } }));
+    try testing.expectEqual(queued, viewer.command_queue.len());
+}
+
+test "overflowed output during initial hydration marks the pane stale" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const shown = viewer.panes.get(1).?;
+    shown.phase = .initial_hydrating;
+
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .output_overflow = .{
+        .pane_id = 1,
+        .bytes = 10,
+    } } }).len);
+    try testing.expect(shown.stale);
+    try testing.expectEqual(Viewer.Pane.Phase.initial_hydrating, shown.phase);
+}
+
+test "overflowed output during a resize waits for the resize" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const shown = viewer.panes.get(1).?;
+    viewer.resize_inflight = .{ .arena = .init(testing.allocator) };
+    defer {
+        viewer.resize_inflight.?.deinit(testing.allocator);
+        viewer.resize_inflight = null;
+    }
+
+    try expectNoCommand(viewer.next(.{ .tmux = .{ .output_overflow = .{
+        .pane_id = 1,
+        .bytes = 10,
+    } } }));
+    try testing.expect(shown.stale);
+    try testing.expectEqual(Viewer.Pane.Phase.live, shown.phase);
+}
+
+test "overflowed output on a hidden pane recaptures it when shown" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const hidden = viewer.panes.get(2).?;
+
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .output_overflow = .{
+        .pane_id = 2,
+        .bytes = 10,
+    } } }).len);
+    try testing.expect(hidden.stale and !hidden.flow_paused);
+    try testing.expectEqual(0, viewer.command_queue.len());
+
+    _ = testSelectWindow(&viewer, 2);
+    try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, hidden.phase);
+
+    // Unknown panes are ignored.
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .output_overflow = .{
+        .pane_id = 99,
+        .bytes = 10,
+    } } }).len);
+    try testing.expect(viewer.state != .defunct);
+}
+
+test "old extended output triggers a snapshot" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const shown = viewer.panes.get(1).?;
+
+    var data = "backlog".*;
+    const actions = viewer.next(.{ .tmux = .{ .extended_output = .{
+        .pane_id = 1,
+        .age_ms = 1600,
+        .data = &data,
+    } } });
+    try testing.expect(testCommandWith(actions, "refresh-client -A '%1:pause'") != null);
+    try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, shown.phase);
+    const queued = viewer.command_queue.len();
+
+    // The held bytes are in the snapshot, not applied.
+    {
+        const kept = try shown.terminal_owner.terminal.plainString(testing.allocator);
+        defer testing.allocator.free(kept);
+        try testing.expectEqualStrings("shown", kept);
+    }
+
+    // More old output while recapturing asks for nothing more.
+    const again = viewer.next(.{ .tmux = .{ .extended_output = .{
+        .pane_id = 1,
+        .age_ms = 1700,
+        .data = &data,
+    } } });
+    try expectNoCommand(again);
+    try testing.expectEqual(queued, viewer.command_queue.len());
+    try testing.expect(viewer.state != .defunct);
+}
+
+test "old extended output on a hidden pane is applied" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+
+    var data = "!".*;
+    const actions = viewer.next(.{ .tmux = .{ .extended_output = .{
+        .pane_id = 2,
+        .age_ms = 5000,
+        .data = &data,
+    } } });
+    try expectNoCommand(actions);
+    try testing.expectEqual(Viewer.Pane.Phase.live, viewer.panes.get(2).?.phase);
+}
+
+test "fresh extended output is applied" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const shown = viewer.panes.get(1).?;
+
+    var data = "!".*;
+    const actions = viewer.next(.{ .tmux = .{ .extended_output = .{
+        .pane_id = 1,
+        .age_ms = 200,
+        .data = &data,
+    } } });
+    try expectNoCommand(actions);
+    try testing.expectEqual(Viewer.Pane.Phase.live, shown.phase);
+    try testing.expect(!shown.stale);
+    const contents = try shown.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("shown!", contents);
+}
+
+/// One chunk of a kitty upload as kitty-img sends it: its own passthrough.
+fn testKittyChunk(comptime command: []const u8) [command.len + 16]u8 {
+    return ("\x1bPtmux;\x1b\x1b_G" ++ command ++ "\x1b\x1b\\\x1b\\").*;
+}
+
+fn testHasPaneChange(actions: []const Viewer.Action, pane_id: usize) bool {
+    for (actions) |action| switch (action) {
+        .pane_changed => |change| if (change.pane_id == pane_id) return true,
+        else => {},
+    };
+    return false;
+}
+
+test "an open kitty upload lets its pane fall 300 s behind before tmux pauses it" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+
+    var first = testKittyChunk("a=T,U=1,i=7,q=2,f=24,s=3,v=1,m=1;AAAA");
+    const opened = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 2, .data = &first } } });
+    try testing.expect(testCommandWith(opened, "refresh-client -f pause-after=300") != null);
+    try testing.expect(testHasPaneChange(opened, 2));
+
+    var middle = testKittyChunk("m=1;AAAA");
+    try expectNoCommand(viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 2, .data = &middle } } }));
+
+    var last = testKittyChunk("m=0;AAAA");
+    const closed = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 2, .data = &last } } });
+    try testing.expect(testCommandWith(closed, "refresh-client -f pause-after=10") != null);
+    try testing.expect(testHasPaneChange(closed, 2));
+    try testing.expect(viewer.panes.get(2).?.terminal_owner.terminal.screens.active.kitty_images.images.get(7) != null);
+    try testing.expect(viewer.state != .defunct);
+}
+
+test "the pause-after age comes back only when every pane's upload has ended" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+
+    var first = testKittyChunk("a=T,U=1,i=7,q=2,f=24,s=2,v=1,m=1;AAAA");
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &first } } });
+    var other = testKittyChunk("a=T,U=1,i=8,q=2,f=24,s=2,v=1,m=1;AAAA");
+    try expectNoCommand(viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 2, .data = &other } } }));
+
+    var last = testKittyChunk("m=0;AAAA");
+    try expectNoCommand(viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &last } } }));
+    var other_last = testKittyChunk("m=0;AAAA");
+    const closed = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 2, .data = &other_last } } });
+    try testing.expect(testCommandWith(closed, "refresh-client -f pause-after=10") != null);
+}
+
+test "a pause in the middle of an upload ends it and brings the pause-after age back" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const hidden = viewer.panes.get(2).?;
+
+    var first = testKittyChunk("a=T,U=1,i=7,q=2,f=24,s=2,v=1,m=1;AAAA");
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 2, .data = &first } } });
+
+    // tmux dropped the rest of the upload; the hidden pane stays paused until it's shown.
+    const paused = viewer.next(.{ .tmux = .{ .pause = 2 } });
+    try testing.expect(testCommandWith(paused, "refresh-client -f pause-after=10") != null);
+    try testing.expect(testCommandWith(paused, "refresh-client -A '%2:continue'") == null);
+    try testing.expect(hidden.flow_paused and hidden.stale);
+    try testing.expect(!hidden.kitty.upload_open);
+    try testing.expect(viewer.state != .defunct);
+}
+
+test "a pause of a shown pane in the middle of an upload recaptures it too" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+
+    var first = testKittyChunk("a=T,U=1,i=7,q=2,f=24,s=2,v=1,m=1;AAAA");
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &first } } });
+
+    const paused = viewer.next(.{ .tmux = .{ .pause = 1 } });
+    try testing.expect(testCommandWith(paused, "refresh-client -f pause-after=10") != null);
+    try testing.expect(testCommandWith(paused, "refresh-client -A '%1:pause'") != null);
+}
+
+test "old extended output in the middle of an upload is applied, not dropped for a snapshot" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    const shown = viewer.panes.get(1).?;
+
+    var first = testKittyChunk("a=T,U=1,i=7,q=2,f=24,s=2,v=1,m=1;AAAA");
+    _ = viewer.next(.{ .tmux = .{ .extended_output = .{ .pane_id = 1, .age_ms = 200, .data = &first } } });
+    var last = testKittyChunk("m=0;AAAA");
+    const actions = viewer.next(.{ .tmux = .{ .extended_output = .{
+        .pane_id = 1,
+        .age_ms = 12_000,
+        .data = &last,
+    } } });
+    try testing.expect(testCommandWith(actions, "refresh-client -A '%1:pause'") == null);
+    try testing.expectEqual(Viewer.Pane.Phase.live, shown.phase);
+    try testing.expect(shown.terminal_owner.terminal.screens.active.kitty_images.images.get(7) != null);
+
+    // Once it has ended, old output is a snapshot's again.
+    var backlog = "backlog".*;
+    const after = viewer.next(.{ .tmux = .{ .extended_output = .{ .pane_id = 1, .age_ms = 1600, .data = &backlog } } });
+    try testing.expect(testCommandWith(after, "refresh-client -A '%1:pause'") != null);
+}
+
+test "an upload asks tmux 3.1 for no pause-after age" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testFlowViewer(&viewer);
+    testing.allocator.free(viewer.tmux_version);
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.1c");
+
+    var first = testKittyChunk("a=T,U=1,i=7,q=2,f=24,s=2,v=1,m=1;AAAA");
+    const opened = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 2, .data = &first } } });
+    try expectNoCommand(opened);
+    try testing.expect(testHasPaneChange(opened, 2));
+}
+
+test "reattach clears pause state" {
+    {
+        var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+        defer viewer.deinit();
+        try testFlowViewer(&viewer);
+        _ = viewer.next(.{ .tmux = .{ .pause = 2 } });
+        var data = "x".*;
+        _ = viewer.next(.{ .tmux = .{ .extended_output = .{
+            .pane_id = 1,
+            .age_ms = 1600,
+            .data = &data,
+        } } });
+        try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, viewer.panes.get(1).?.phase);
+    }
+
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    var sent: std.ArrayList(u8) = .empty;
+    defer sent.deinit(testing.allocator);
+    try testStartupCommands(&viewer, "3.5a", &sent);
+    try testing.expect(std.mem.containsAtLeast(u8, sent.items, 1, "refresh-client -f pause-after=10"));
+    _ = testComplete(&viewer, "$1 @1 1 %1 20 10 9ede,20x10,0,0,1 9ede,20x10,0,0,1 a");
+    _ = testComplete(&viewer, ""); // pause-after
+    _ = testComplete(&viewer, testStateLine(1, 20, 10));
+    while (!viewer.command_queue.empty()) _ = testComplete(&viewer, "");
+    const pane = viewer.panes.get(1).?;
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    try testing.expect(!pane.flow_paused);
+}
+
+test "pause during initial hydration is continued once shown" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
+    defer viewer.deinit();
+    _ = viewer.next(.handshake_ok);
+    _ = viewer.next(.{ .tmux = .{ .session_changed = .{ .id = 1, .name = "s" } } });
+    _ = testComplete(&viewer, "3.5a");
+    _ = testComplete(&viewer, "$1 @1 1 %1 20 10 9ede,20x10,0,0,1 9ede,20x10,0,0,1 a\n" ++
+        "$1 @2 0 %2 20 10 9edf,20x10,0,0,2 9edf,20x10,0,0,2 b");
+    _ = testComplete(&viewer, ""); // pause-after
+
+    try testing.expectEqual(Viewer.Pane.Phase.initial_hydrating, viewer.panes.get(1).?.phase);
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .pause = 1 } }).len);
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .pause = 2 } }).len);
+
+    // The shown pane is continued and recaptured when hydration ends.
+    var continued = testCommandWith(
+        testComplete(&viewer, testStateLine(1, 20, 10) ++ "\n" ++ testStateLine(2, 20, 10)),
+        "refresh-client -A '%1:continue'",
+    ) != null;
+    var replies: usize = 0;
+    while (!continued and !viewer.command_queue.empty() and replies < 20) : (replies += 1) {
+        const actions = testComplete(&viewer, "");
+        try testing.expect(testCommandWith(actions, "refresh-client -A '%2:continue'") == null);
+        continued = testCommandWith(actions, "refresh-client -A '%1:continue'") != null;
+    }
+    try testing.expect(continued);
+    try testing.expect(viewer.state != .defunct);
+
+    // The hidden one stays paused through the rest of hydration.
+    while (!viewer.command_queue.empty() and replies < 40) : (replies += 1) {
+        const actions = testComplete(&viewer, "");
+        try testing.expect(testCommandWith(actions, "refresh-client -A '%2:continue'") == null);
+    }
+    try testing.expect(viewer.state != .defunct);
+    try testing.expectEqual(Viewer.Pane.Phase.live, viewer.panes.get(2).?.phase);
+    try testing.expect(viewer.panes.get(2).?.flow_paused);
+
+    // It's continued and recaptured when its window is shown.
+    const switched = testSelectWindow(&viewer, 2);
+    const resumed = testCommandIndex(switched, "refresh-client -A '%2:continue'").?;
+    const paused = testCommandIndex(switched, "refresh-client -A '%2:pause'").?;
+    try testing.expect(resumed < paused);
+}
+
+test "initial hydration captures the shown pane first, then its window, then the rest" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
+    defer viewer.deinit();
+    _ = viewer.next(.handshake_ok);
+    _ = viewer.next(.{ .tmux = .{ .session_changed = .{ .id = 1, .name = "s" } } });
+    _ = testComplete(&viewer, "3.5a");
+    // The current window is @2, split, with %3 its active pane; tmux lists
+    // @1's pane, then @2's, then @3's.
+    var members: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (members.items) |member| testing.allocator.free(member);
+        members.deinit(testing.allocator);
+    }
+    // Each reply's actions last only until the next one: their members are
+    // copied at once.
+    for ([_][]const u8{
+        "$1 @1 0 %1 20 10 9ede,20x10,0,0,1 9ede,20x10,0,0,1 a\n" ++
+            "$1 @2 1 %3 20 10 f447,20x10,0,0{10x10,0,0,2,9x10,11,0,3} f447,20x10,0,0{10x10,0,0,2,9x10,11,0,3} b\n" ++
+            "$1 @3 0 %4 20 10 9ee1,20x10,0,0,4 9ee1,20x10,0,0,4 c",
+        "", // pause-after
+    }) |reply| for (testComplete(&viewer, reply)) |action| switch (action) {
+        .command => |group| for (group.members) |member| {
+            try members.append(testing.allocator, try testing.allocator.dupe(u8, member));
+        },
+        else => {},
+    };
+
+    // Each pane's captures, in the order they're sent.
+    var order: std.ArrayList(usize) = .empty;
+    defer order.deinit(testing.allocator);
+    var captures = [_]usize{0} ** 5;
+    for (members.items) |member| {
+        if (!std.mem.startsWith(u8, member, "capture-pane ")) continue;
+        const at = std.mem.lastIndexOf(u8, member, "-t %").?;
+        const id = try std.fmt.parseInt(usize, member[at + 4 ..], 10);
+        if (captures[id] == 0) try order.append(testing.allocator, id);
+        captures[id] += 1;
+    }
+    try testing.expectEqualSlices(usize, &.{ 3, 2, 1, 4 }, order.items);
+    // Nothing is dropped: every pane gets the same captures.
+    for (captures[1..]) |count| try testing.expectEqual(captures[1], count);
+    try testing.expect(captures[1] > 0);
+}
+
+test "minimum tmux version" {
+    try testing.expect(!Viewer.supportsTmuxVersion("2.9a"));
+    try testing.expect(!Viewer.supportsTmuxVersion("3.0a"));
+    try testing.expect(Viewer.supportsTmuxVersion("3.1"));
+    try testing.expect(Viewer.supportsTmuxVersion("3.1c"));
+    try testing.expect(Viewer.supportsTmuxVersion("3.2a"));
+    try testing.expect(Viewer.supportsTmuxVersion("next-3.1"));
+    try testing.expect(Viewer.supportsTmuxVersion("4.0"));
+    try testing.expect(!Viewer.supportsTmuxVersion("3"));
+    try testing.expect(!Viewer.supportsTmuxVersion("3.x"));
+    try testing.expect(!Viewer.supportsTmuxVersion("unknown"));
+}
+
+test "list-windows parses the complete final window name" {
+    const prefix =
+        "$42 @7 1 %3 83 44 b7dd,83x44,0,0,3 b7dd,83x44,0,0,3";
+
+    const named = try Viewer.parseWindowListLine(prefix ++ " editor window");
+    try testing.expectEqual(42, named.session_id);
+    try testing.expectEqual(7, named.window_id);
+    try testing.expectEqualStrings("editor window", named.window_name);
+
+    const padded = try Viewer.parseWindowListLine(prefix ++ "  padded name  ");
+    try testing.expectEqualStrings(" padded name  ", padded.window_name);
+
+    const empty = try Viewer.parseWindowListLine(prefix ++ " ");
+    try testing.expectEqualStrings("", empty.window_name);
+
+    const escaped_control = try Viewer.parseWindowListLine(prefix ++ " a\\001b");
+    try testing.expectEqualStrings("a\\001b", escaped_control.window_name);
+
+    const escaped_sequence = try Viewer.parseWindowListLine(prefix ++ " e\\033]x");
+    try testing.expectEqualStrings("e\\033]x", escaped_sequence.window_name);
+
+    const escaped_invalid = try Viewer.parseWindowListLine(prefix ++ " f\\377g");
+    try testing.expectEqualStrings("f\\377g", escaped_invalid.window_name);
+
+    const raw_tab = try Viewer.parseWindowListLine(prefix ++ " tab\tname");
+    try testing.expectEqualStrings("tab\tname", raw_tab.window_name);
+
+    try testing.expectError(
+        error.InvalidWindowRecord,
+        Viewer.parseWindowListLine(prefix),
+    );
+}
+
+test "list-windows command requests the standard tmux window name" {
+    var builder: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer builder.deinit();
+    const command: Command = .list_windows;
+    try command.formatCommand(&builder.writer);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        builder.writer.buffered(),
+        " #{window_name}'",
+    ));
+}
+
+test "pane state query requests specific tmux mouse flags" {
+    // The aggregate mouse_any_flag is not an output variable, so the query
+    // can only request the specific selector and format flags.
+    for ([_]output.Variable{
+        .mouse_all_flag,
+        .mouse_button_flag,
+        .mouse_standard_flag,
+        .mouse_utf8_flag,
+        .mouse_sgr_flag,
+    }) |variable| {
+        try testing.expect(std.mem.indexOfScalar(output.Variable, Format.list_panes.vars, variable) != null);
+    }
+}
+
+test "pane hydration restores tmux mouse modes and effective flags" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try addTestPane(&viewer);
+    const terminal = &pane.terminal_owner.terminal;
+    var state_buffer: [256]u8 = undefined;
+
+    const cases = [_]struct {
+        state: TestPaneState,
+        event: mouse.Event,
+        format: mouse.Format,
+        screen: ScreenSet.Key = .primary,
+    }{
+        .{
+            .state = .{ .mouse_standard = true, .mouse_utf8 = true },
+            .event = .normal,
+            .format = .utf8,
+        },
+        .{
+            // The alternate-screen case proves routing observes the hydrated
+            // effective mode before the application emits any live output.
+            .state = .{
+                .alternate_on = true,
+                .mouse_button = true,
+                .mouse_sgr = true,
+            },
+            .event = .button,
+            .format = .sgr,
+            .screen = .alternate,
+        },
+        .{
+            // Conflicting input also proves all-motion and SGR precedence.
+            .state = .{
+                .mouse_all = true,
+                .mouse_button = true,
+                .mouse_standard = true,
+                .mouse_utf8 = true,
+                .mouse_sgr = true,
+            },
+            .event = .any,
+            .format = .sgr,
+        },
+        .{ .state = .{}, .event = .none, .format = .x10 },
+    };
+
+    for (cases) |case| {
+        _ = try viewer.receivedPaneState(null, try testPaneState(&state_buffer, case.state));
+        try testing.expectEqual(case.screen, pane.active_screen);
+        try testing.expectEqual(terminal.screens.get(case.screen).?, terminal.screens.active);
+        try testing.expectEqual(case.event, terminal.flags.mouse_event);
+        try testing.expectEqual(case.event == .normal, terminal.modes.get(.mouse_event_normal));
+        try testing.expectEqual(case.event == .button, terminal.modes.get(.mouse_event_button));
+        try testing.expectEqual(case.event == .any, terminal.modes.get(.mouse_event_any));
+        try testing.expect(!terminal.modes.get(.mouse_event_x10));
+        try testing.expectEqual(case.format, terminal.flags.mouse_format);
+        try testing.expectEqual(case.format == .utf8, terminal.modes.get(.mouse_format_utf8));
+        try testing.expectEqual(case.format == .sgr, terminal.modes.get(.mouse_format_sgr));
+        try testing.expect(!terminal.modes.get(.mouse_format_urxvt));
+        try testing.expect(!terminal.modes.get(.mouse_format_sgr_pixels));
+    }
+}
+
+test "pane state ignores out of bounds scroll regions" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try addTestPane(&viewer);
+    const terminal = &pane.terminal_owner.terminal;
+    var state_buffer: [256]u8 = undefined;
+
+    // An empty region, then one far past the screen. The rest of the line
+    // still applies.
+    for ([_][2]usize{ .{ 2, 1 }, .{ 0, 60000 } }) |region| {
+        _ = try viewer.receivedPaneState(null, try testPaneState(&state_buffer, .{
+            .cursor_y = 2,
+            .scroll_region_upper = region[0],
+            .scroll_region_lower = region[1],
+        }));
+        try testing.expectEqual(2, pane.cursor.?.y);
+        try testing.expectEqual(0, terminal.scrolling_region.top);
+        try testing.expectEqual(terminal.rows - 1, terminal.scrolling_region.bottom);
+    }
+
+    // Vertical tabs act as linefeeds and must scroll within the screen.
+    pane.phase = .live;
+    var vertical_tabs = [_]u8{0x0b} ** 30;
+    _ = viewer.next(.{ .tmux = .{ .output = .{
+        .pane_id = 1,
+        .data = &vertical_tabs,
+    } } });
+    try testing.expectEqual(terminal.rows - 1, terminal.screens.active.cursor.y);
+}
+
+test "pane refresh preserves parser-only mouse modes" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try addTestPane(&viewer);
+    const terminal = &pane.terminal_owner.terminal;
+    var state_buffer: [256]u8 = undefined;
+
+    _ = try viewer.receivedPaneState(null, try testPaneState(&state_buffer, .{}));
+    pane.stream.nextSlice("\x1b[?9h\x1b[?1015h");
+    pane.phase = .refreshing;
+    _ = try viewer.receivedPaneState(1, try testPaneState(&state_buffer, .{}));
+    _ = try viewer.receivedPanePending(1, .{ .captured = "" });
+    try testing.expectEqual(.x10, terminal.flags.mouse_event);
+    try testing.expect(terminal.modes.get(.mouse_event_x10));
+    try testing.expectEqual(.urxvt, terminal.flags.mouse_format);
+    try testing.expect(terminal.modes.get(.mouse_format_urxvt));
+
+    pane.stream.nextSlice("\x1b[?1016h");
+    pane.phase = .refreshing;
+    _ = try viewer.receivedPaneState(1, try testPaneState(&state_buffer, .{}));
+    _ = try viewer.receivedPanePending(1, .{ .captured = "" });
+    try testing.expectEqual(.x10, terminal.flags.mouse_event);
+    try testing.expect(terminal.modes.get(.mouse_event_x10));
+    try testing.expectEqual(.sgr_pixels, terminal.flags.mouse_format);
+    try testing.expect(terminal.modes.get(.mouse_format_urxvt));
+    try testing.expect(terminal.modes.get(.mouse_format_sgr_pixels));
+}
+
+test "active topology creates configured pane terminals" {
+    const max_scrollback: usize = 123_456;
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{
+        .max_scrollback = max_scrollback,
+    });
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.session_id = 42;
+
+    const topology =
+        \\$42 @0 1 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 zero
+        \\$42 @1 0 %1 83 44 b7de,83x44,0,0,1 b7de,83x44,0,0,1 one
+    ;
+    {
+        var arena = viewer.action_arena.promote(viewer.alloc);
+        defer viewer.action_arena = arena.state;
+        var actions: std.ArrayList(Viewer.Action) = .empty;
+        try viewer.receivedListWindows(
+            arena.allocator(),
+            &actions,
+            topology,
+        );
+        try testing.expectEqual(1, actions.items.len);
+        try testing.expect(actions.items[0] == .windows);
+    }
+
+    try testing.expectEqual(2, viewer.windows.items.len);
+    try testing.expect(viewer.windows.items[0].is_active);
+    try testing.expectEqual(0, viewer.windows.items[0].active_pane_id);
+    try testing.expect(!viewer.windows.items[1].is_active);
+    try testing.expectEqual(1, viewer.windows.items[1].active_pane_id);
+    {
+        const terminal_owner = viewer.panes.get(0).?.terminal_owner;
+        terminal_owner.mutex.lockUncancelable(terminal_owner.terminal.io());
+        defer terminal_owner.mutex.unlock(terminal_owner.terminal.io());
+        try testing.expectEqual(
+            max_scrollback,
+            terminal_owner.terminal.screens.get(.primary).?.pages.limits.bytes.explicit,
+        );
+    }
+
+    const queue_len = viewer.command_queue.len();
+    const sent_command_count = viewer.sent_command_count;
+    const pane_count = viewer.panes.count();
+    {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        failing.fail_index = failing.alloc_index;
+        const original_alloc = viewer.alloc;
+        defer viewer.alloc = original_alloc;
+        viewer.alloc = failing.allocator();
+
+        const pane_changed = viewer.next(.{ .tmux = .{
+            .window_pane_changed = .{ .window_id = 1, .pane_id = 7 },
+        } });
+        try testing.expectEqual(1, pane_changed.len);
+        try testing.expect(pane_changed[0] == .windows);
+        try testing.expectEqual(viewer.windows.items.ptr, pane_changed[0].windows.ptr);
+        try testing.expectEqual(7, viewer.windows.items[1].active_pane_id);
+
+        try testing.expectEqual(0, viewer.next(.{ .tmux = .{
+            .window_pane_changed = .{ .window_id = 1, .pane_id = 7 },
+        } }).len);
+        try testing.expectEqual(0, viewer.next(.{ .tmux = .{
+            .window_pane_changed = .{ .window_id = 99, .pane_id = 9 },
+        } }).len);
+        try testing.expectEqual(0, viewer.next(.{ .tmux = .{
+            .session_window_changed = .{ .session_id = 99, .window_id = 1 },
+        } }).len);
+        try testing.expectEqual(0, viewer.next(.{ .tmux = .{
+            .session_window_changed = .{ .session_id = 42, .window_id = 99 },
+        } }).len);
+
+        const window_changed = viewer.next(.{ .tmux = .{
+            .session_window_changed = .{ .session_id = 42, .window_id = 1 },
+        } });
+        try testing.expectEqual(1, window_changed.len);
+        try testing.expect(window_changed[0] == .windows);
+        try testing.expect(!viewer.windows.items[0].is_active);
+        try testing.expect(viewer.windows.items[1].is_active);
+        try testing.expectEqual(0, viewer.next(.{ .tmux = .{
+            .session_window_changed = .{ .session_id = 42, .window_id = 1 },
+        } }).len);
+    }
+
+    try testing.expectEqual(queue_len, viewer.command_queue.len());
+    try testing.expectEqual(sent_command_count, viewer.sent_command_count);
+    try testing.expectEqual(pane_count, viewer.panes.count());
+
+    viewer.resetActionArena();
+    var layout_actions: std.ArrayList(Viewer.Action) = .empty;
+    try viewer.layoutChanged(
+        &layout_actions,
+        1,
+        "b7de,83x44,0,0,1",
+        "b7de,83x44,0,0,1",
+    );
+    try testing.expectEqual(1, layout_actions.items.len);
+    try testing.expect(viewer.windows.items[1].is_active);
+    try testing.expectEqual(7, viewer.windows.items[1].active_pane_id);
+
+    viewer.resetActionArena();
+    {
+        var arena = viewer.action_arena.promote(viewer.alloc);
+        defer viewer.action_arena = arena.state;
+        var actions: std.ArrayList(Viewer.Action) = .empty;
+        try viewer.receivedListWindows(
+            arena.allocator(),
+            &actions,
+            topology,
+        );
+        try testing.expectEqual(1, actions.items.len);
+    }
+    try testing.expect(viewer.windows.items[0].is_active);
+    try testing.expectEqual(0, viewer.windows.items[0].active_pane_id);
+    try testing.expect(!viewer.windows.items[1].is_active);
+    try testing.expectEqual(1, viewer.windows.items[1].active_pane_id);
+}
+
+test "unsupported tmux exits before topology hydration" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+
+    try testViewer(&viewer, &.{
+        .{ .input = .handshake_ok },
+        .{
+            .input = .{ .tmux = .{ .session_changed = .{
+                .id = 1,
+                .name = "old",
+            } } },
+            .contains_command = "display-message",
+        },
+        .{
+            .input = .{ .tmux = .{ .block_end = testClientBlock("3.0a") } },
+            .contains_tags = &.{.exit},
+            .check = (struct {
+                fn check(v: *Viewer, actions: []const Viewer.Action) anyerror!void {
+                    try testing.expectEqual(1, actions.len);
+                    try testing.expectEqual(State.defunct, v.state);
+                    try testing.expectEqualStrings("", v.tmux_version);
+                }
+            }).check,
+        },
+    });
+}
+
+test "zero history limit omits initial history capture" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{
+        .history_line_limit = 0,
+    });
+    defer viewer.deinit();
+
+    try testViewer(&viewer, &.{
+        .{ .input = .handshake_ok },
+        .{
+            .input = .{ .tmux = .{ .session_changed = .{
+                .id = 1,
+                .name = "no-history",
+            } } },
+            .contains_command = "display-message",
+        },
+        .{
+            .input = .{ .tmux = .{ .block_end = testClientBlock("3.1") } },
+        },
+        .{
+            .input = .{ .tmux = .{
+                .block_end = testClientBlock("$1 @0 1 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 shell"),
+            } },
+            .check_command = (struct {
+                fn check(_: *Viewer, command: []const u8) anyerror!void {
+                    try testing.expect(std.mem.startsWith(u8, command, "list-panes -s"));
+                    try testing.expectEqual(3, std.mem.count(u8, command, "capture-pane"));
+                    try testing.expectEqual(3, std.mem.count(u8, command, " ; "));
+                    try testing.expectEqual(3, std.mem.count(u8, command, "-t %0"));
+                    try testing.expect(!std.mem.containsAtLeast(u8, command, 1, " -S "));
+                }
+            }).check,
+        },
+    });
+}
+
+test "immediate exit" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+
+    try testViewer(&viewer, &.{
+        .{
+            .input = .{ .tmux = .{ .exit = "" } },
+            .contains_tags = &.{.exit},
+        },
+        .{
+            .input = .{ .tmux = .{ .exit = "" } },
+            .check = (struct {
+                fn check(_: *Viewer, actions: []const Viewer.Action) anyerror!void {
+                    try testing.expectEqual(0, actions.len);
+                }
+            }).check,
+        },
+    });
+}
+
+test "direct viewer accepts only the server attach block" {
+    var server_viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer server_viewer.deinit();
+    var server_block = testClientBlock("");
+    server_block.meta.flags = 0;
+    try testing.expectEqual(
+        0,
+        server_viewer.next(.{ .tmux = .{ .block_end = server_block } }).len,
+    );
+    try testing.expectEqual(State.startup_session, server_viewer.state);
+
+    var client_viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer client_viewer.deinit();
+    const actions = client_viewer.next(.{ .tmux = .{
+        .block_end = testClientBlock(""),
+    } });
+    try testing.expectEqual(1, actions.len);
+    try testing.expect(actions[0] == .exit);
+    try testing.expectEqual(State.defunct, client_viewer.state);
+}
+
+test "session changed resets state" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{ .history_line_limit = 2_000, .pause_before_hydration = false });
+    defer viewer.deinit();
+
+    try testViewer(&viewer, &.{
+        // Initial startup
+        .{ .input = .handshake_ok },
+        .{
+            .input = .{ .tmux = .{ .session_changed = .{
+                .id = 1,
+                .name = "first",
+            } } },
+            .contains_command = "display-message",
+        },
+        // Receive version response, which triggers list-windows
+        .{
+            .input = .{ .tmux = .{ .block_end = testClientBlock("3.5a") } },
+        },
+        // Receive window layout with two panes (same format as "initial flow" test)
+        .{
+            .input = .{ .tmux = .{
+                .block_end = testClientBlock(
+                    \\$1 @0 1 %0 83 44 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] shell
+                    ,
+                ),
+            } },
+            .contains_tags = &.{ .windows, .command },
+            .check = (struct {
+                fn check(v: *Viewer, actions: []const Viewer.Action) anyerror!void {
+                    try testing.expectEqual(1, v.session_id);
+                    try testing.expectEqualStrings("first", v.session_name);
+                    try testing.expectEqual(1, v.windows.items.len);
+                    try testing.expectEqual(2, v.panes.count());
+                    try testing.expectEqualStrings("3.5a", v.tmux_version);
+
+                    for (actions) |action| switch (action) {
+                        .windows => |windows| {
+                            // The action must reference viewer-owned state,
+                            // not the temporary list used while parsing.
+                            try testing.expectEqual(v.windows.items.ptr, windows.ptr);
+                            try testing.expectEqual(v.windows.items.len, windows.len);
+                            try testing.expectEqual(@as(usize, 0), windows[0].id);
+                            return;
+                        },
+                        else => {},
+                    };
+                    return error.TestExpectedWindowsAction;
+                }
+            }).check,
+        },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } }, // pause-after reply
+        // tmux queues session-change notifications after all command response
+        // blocks that preceded the switch. Drain the pane hydration group
+        // before injecting the notification below.
+        .{
+            .input = .{ .tmux = .{ .block_end = testClientBlock(
+                \\%0;83;20;0;0;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;19;8,16;0;shell
+                \\%1;83;23;0;0;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;22;8,16;1;editor
+                ,
+            ) } },
+        },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        // Now session changes - should reset everything but keep version
+        .{
+            .input = .{ .tmux = .{ .session_changed = .{
+                .id = 2,
+                .name = "second",
+            } } },
+            .contains_tags = &.{ .windows, .command },
+            .contains_command = "list-windows",
+            .check = (struct {
+                fn check(v: *Viewer, actions: []const Viewer.Action) anyerror!void {
+                    // Session ID should be updated
+                    try testing.expectEqual(2, v.session_id);
+                    try testing.expectEqualStrings("second", v.session_name);
+                    // Windows should be cleared (empty windows action sent)
+                    var found_empty_windows = false;
+                    for (actions) |action| {
+                        if (action == .windows and action.windows.len == 0) {
+                            found_empty_windows = true;
+                        }
+                    }
+                    try testing.expect(found_empty_windows);
+                    // Old windows should be cleared
+                    try testing.expectEqual(0, v.windows.items.len);
+                    // Old panes should be cleared
+                    try testing.expectEqual(0, v.panes.count());
+                    // Version should still be preserved
+                    try testing.expectEqualStrings("3.5a", v.tmux_version);
+                    try testing.expectEqual(2_000, v.options.history_line_limit.?);
+                }
+            }).check,
+        },
+        // Receive new window layout for new session (same layout, different session/window)
+        // Uses same pane IDs 0,1 - they should be re-created since old panes were cleared
+        .{
+            .input = .{ .tmux = .{
+                .block_end = testClientBlock(
+                    \\$2 @1 1 %0 83 44 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] shell
+                    ,
+                ),
+            } },
+            .contains_tags = &.{ .windows, .command },
+            .check = (struct {
+                fn check(v: *Viewer, _: []const Viewer.Action) anyerror!void {
+                    try testing.expectEqual(2, v.session_id);
+                    try testing.expectEqual(1, v.windows.items.len);
+                    try testing.expectEqual(1, v.windows.items[0].id);
+                    // Panes 0 and 1 should be created (fresh, since old ones were cleared)
+                    try testing.expectEqual(2, v.panes.count());
+                }
+            }).check,
+        },
+        .{
+            .input = .{ .tmux = .{ .exit = "" } },
+            .contains_tags = &.{.exit},
+        },
+    });
+}
+
+test "session changed with pending commands fails closed" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+
+    _ = viewer.next(.handshake_ok);
+    const startup = viewer.next(.{ .tmux = .{ .session_changed = .{
+        .id = 1,
+        .name = "first",
+    } } });
+    try testing.expectEqual(2, startup.len);
+    try testing.expect(startup[0] == .command);
+    try testing.expect(startup[1] == .command);
+    try testing.expectEqual(2, viewer.sent_command_count);
+
+    const actions = viewer.next(.{ .tmux = .{ .session_changed = .{
+        .id = 2,
+        .name = "second",
+    } } });
+    try testing.expectEqual(1, actions.len);
+    try testing.expect(actions[0] == .exit);
+    try testing.expectEqual(State.defunct, viewer.state);
+}
+
+test "initial session name allocation failure is atomic" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var viewer = try Viewer.init(testing.io, failing.allocator(), .{});
+    var viewer_live = true;
+    defer if (viewer_live) viewer.deinit();
+
+    _ = viewer.next(.handshake_ok);
+    failing.fail_index = failing.alloc_index;
+    const actions = viewer.next(.{ .tmux = .{ .session_changed = .{
+        .id = 42,
+        .name = "not-retained",
+    } } });
+
+    try testing.expectEqual(1, actions.len);
+    try testing.expect(actions[0] == .exit);
+    try testing.expectEqual(State.defunct, viewer.state);
+    try testing.expectEqual(0, viewer.session_id);
+    try testing.expectEqualStrings("", viewer.session_name);
+
+    viewer.deinit();
+    viewer_live = false;
+    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+test "initial flow" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{ .history_line_limit = 2_000, .pause_before_hydration = false });
+    defer viewer.deinit();
+    var pre_topology_prefix = [_]u8{0xE2};
+
+    try testViewer(&viewer, &.{
+        .{ .input = .handshake_ok },
+        .{
+            .input = .{ .tmux = .{ .session_changed = .{
+                .id = 42,
+                .name = "main",
+            } } },
+            .contains_command = "display-message",
+            .check = (struct {
+                fn check(v: *Viewer, _: []const Viewer.Action) anyerror!void {
+                    try testing.expectEqual(42, v.session_id);
+                    try testing.expectEqualStrings("main", v.session_name);
+                }
+            }).check,
+        },
+        .{
+            .input = .{ .tmux = .{ .block_end = testClientBlock("3.5a") } },
+            .check = (struct {
+                fn check(v: *Viewer, _: []const Viewer.Action) anyerror!void {
+                    try testing.expectEqualStrings("3.5a", v.tmux_version);
+                }
+            }).check,
+        },
+        .{
+            .input = .{ .tmux = .{ .output = .{
+                .pane_id = 1,
+                .data = &pre_topology_prefix,
+            } } },
+            .check = (struct {
+                fn check(v: *Viewer, actions: []const Viewer.Action) anyerror!void {
+                    try testing.expectEqual(0, actions.len);
+                    try testing.expectEqual(1, v.untracked_utf8.get(1).?.len);
+                }
+            }).check,
+        },
+        .{
+            .input = .{ .tmux = .{
+                .block_end = testClientBlock(
+                    \\$0 @0 1 %0 83 44 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] 027b,83x44,0,0[83x20,0,0,0,83x23,0,21,1] shell
+                    ,
+                ),
+            } },
+            .contains_tags = &.{ .windows, .command },
+            .check = (struct {
+                fn check(v: *Viewer, actions: []const Viewer.Action) anyerror!void {
+                    var found_command = false;
+                    for (actions) |action| switch (action) {
+                        .windows => |windows| {
+                            try testing.expectEqual(v.windows.items.ptr, windows.ptr);
+                            try testing.expectEqual(v.windows.items.len, windows.len);
+                        },
+                        .command => found_command = true,
+                        else => {},
+                    };
+                    try testing.expect(found_command);
+                }
+            }).check,
+            .check_command = (struct {
+                fn check(_: *Viewer, command: []const u8) anyerror!void {
+                    try testing.expect(std.mem.startsWith(u8, command, "list-panes -s"));
+                    try testing.expectEqual(8, std.mem.count(u8, command, "capture-pane"));
+                    try testing.expectEqual(8, std.mem.count(u8, command, " ; "));
+                    try testing.expectEqual(4, std.mem.count(u8, command, "-t %0"));
+                    try testing.expectEqual(4, std.mem.count(u8, command, "-t %1"));
+                    try testing.expectEqual(6, std.mem.count(u8, command, " -N"));
+                    try testing.expectEqual(2, std.mem.count(u8, command, " -S -2000 "));
+                }
+            }).check,
+        },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } }, // pause-after reply
+    });
+
+    const pane_state =
+        \\%0;83;20;8;0;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;1;0;19;8,16;zsh;/Users/test/shell;one
+        \\%1;83;23;0;0;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;22;8,16;nvim;/Users/test/editor
+    ;
+    const first_responses = [_][]const u8{
+        pane_state,
+        "Hello, world!",
+        "",
+    };
+    for (first_responses, 0..) |response, index| {
+        const actions = viewer.next(.{ .tmux = .{ .block_end = testClientBlock(response) } });
+        if (index == 0) {
+            try testing.expectEqual(1, actions.len);
+            try testing.expect(actions[0] == .windows);
+            try testing.expectEqualStrings("zsh", viewer.panes.get(0).?.current_command);
+            try testing.expectEqualStrings("/Users/test/shell;one", viewer.panes.get(0).?.current_path);
+            try testing.expectEqualStrings("nvim", viewer.panes.get(1).?.current_command);
+            try testing.expectEqualStrings("/Users/test/editor", viewer.panes.get(1).?.current_path);
+        } else {
+            try testing.expectEqual(0, actions.len);
+        }
+    }
+
+    // This output predates the canonical visible snapshot, so it must not be
+    // rendered independently and duplicated by that snapshot.
+    var superseded_output = "superseded".*;
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .output = .{
+        .pane_id = 0,
+        .data = &superseded_output,
+    } } }).len);
+
+    const remaining_responses = [_][]const u8{
+        "snapshot",
+        "",
+        "first visible row",
+        "",
+        "first visible row",
+        "",
+    };
+    const expected_changes = [_]?usize{ null, 0, null, null, null, 1 };
+    for (remaining_responses, expected_changes) |response, expected_change| {
+        const actions = viewer.next(.{ .tmux = .{ .block_end = testClientBlock(response) } });
+        if (expected_change) |id| {
+            try testing.expectEqual(1, actions.len);
+            try testing.expectEqual(id, actions[0].pane_changed.pane_id);
+            try testing.expectEqual(Viewer.Pane.Phase.live, viewer.panes.get(id).?.phase);
+        } else {
+            try testing.expectEqual(0, actions.len);
+        }
+    }
+
+    try testing.expect(viewer.command_queue.empty());
+    try testing.expectEqual(0, viewer.sent_command_count);
+    const pane = viewer.panes.get(0).?;
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    try testing.expectEqual(ScreenSet.Key.primary, pane.active_screen);
+    const history = try pane.terminal_owner.terminal.screens.active.dumpStringAlloc(
+        testing.allocator,
+        .{ .history = .{} },
+    );
+    defer testing.allocator.free(history);
+    try testing.expect(std.mem.containsAtLeast(u8, history, 1, "Hello, world!"));
+
+    var new_output = "new\\134output".*;
+    const changed = viewer.next(.{ .tmux = .{ .output = .{
+        .pane_id = 0,
+        .data = &new_output,
+    } } });
+    try testing.expectEqual(1, changed.len);
+    try testing.expectEqual(0, changed[0].pane_changed.pane_id);
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    const active = try pane.terminal_owner.terminal.screens.active.dumpStringAlloc(
+        testing.allocator,
+        .{ .active = .{} },
+    );
+    defer testing.allocator.free(active);
+    try testing.expect(!std.mem.containsAtLeast(u8, active, 1, "superseded"));
+    try testing.expect(std.mem.containsAtLeast(u8, active, 1, "new\\output"));
+
+    const fresh_pane = viewer.panes.get(1).?;
+    try testing.expect(
+        fresh_pane.terminal_owner.terminal.screens.active.pages.getBottomRight(.history) == null,
+    );
+    const fresh_active = try fresh_pane.terminal_owner.terminal.screens.active.dumpStringAlloc(
+        testing.allocator,
+        .{ .active = .{} },
+    );
+    defer testing.allocator.free(fresh_active);
+    try testing.expectEqualStrings("first visible row", fresh_active);
+
+    var pre_topology_suffix = [_]u8{ 0x82, 0xAC };
+    const fresh_changed = viewer.next(.{ .tmux = .{ .output = .{
+        .pane_id = 1,
+        .data = &pre_topology_suffix,
+    } } });
+    try testing.expectEqual(1, fresh_changed.len);
+    try testing.expectEqual(1, fresh_changed[0].pane_changed.pane_id);
+    const fresh_after_suffix = try fresh_pane.terminal_owner.terminal.screens.active.dumpStringAlloc(
+        testing.allocator,
+        .{ .active = .{} },
+    );
+    defer testing.allocator.free(fresh_after_suffix);
+    try testing.expect(std.mem.containsAtLeast(u8, fresh_after_suffix, 1, "€"));
+
+    var ignored_output = "ignored\\134output".*;
+    try testing.expectEqual(0, viewer.next(.{ .tmux = .{ .output = .{
+        .pane_id = 999,
+        .data = &ignored_output,
+    } } }).len);
+    try testing.expectEqualStrings("ignored\\134output", &ignored_output);
+}
+
+test "untracked UTF-8 allocation failure exits the viewer" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    failing.fail_index = failing.alloc_index;
+    const original_alloc = viewer.alloc;
+    defer viewer.alloc = original_alloc;
+    viewer.alloc = failing.allocator();
+
+    var prefix = [_]u8{0xE2};
+    const actions = viewer.next(.{ .tmux = .{ .output = .{
+        .pane_id = 1,
+        .data = &prefix,
+    } } });
+    try testing.expectEqual(1, actions.len);
+    try testing.expect(actions[0] == .exit);
+    try testing.expectEqual(State.defunct, viewer.state);
+}
+
+test "live output preserves UTF-8 split across notifications" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{
+        .cols = 5,
+        .rows = 1,
+    });
+    pane.phase = .live;
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+
+    var first = [_]u8{0xE2};
+    var second = [_]u8{0x82};
+    var third = [_]u8{0xAC};
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &first } } });
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &second } } });
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &third } } });
+
+    const actual = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(actual);
+    try testing.expectEqualStrings("€", actual);
+}
+
+test "live output action does not allocate" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{
+        .cols = 5,
+        .rows = 1,
+    });
+    pane.phase = .live;
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    failing.fail_index = failing.alloc_index;
+    const original_alloc = viewer.alloc;
+    viewer.alloc = failing.allocator();
+    defer viewer.alloc = original_alloc;
+
+    var bytes = "X".*;
+    const actions = viewer.next(.{ .tmux = .{ .output = .{
+        .pane_id = 1,
+        .data = &bytes,
+    } } });
+    try testing.expectEqual(1, actions.len);
+    try testing.expectEqual(1, actions[0].pane_changed.pane_id);
+    const actual = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(actual);
+    try testing.expectEqualStrings("X", actual);
+}
+
+test "live output preserves CSI split across notifications" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{
+        .cols = 5,
+        .rows = 1,
+    });
+    pane.phase = .live;
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+
+    var first = [_]u8{0x1B};
+    var second = "[1".*;
+    var third = "mX".*;
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &first } } });
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &second } } });
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &third } } });
+
+    const cell = pane.terminal_owner.terminal.screens.active.pages.getCell(.{
+        .screen = .{ .x = 0, .y = 0 },
+    }).?.cell;
+    try testing.expectEqual(@as(u21, 'X'), cell.codepoint());
+    try testing.expect(cell.style_id != 0);
+    try testing.expect(pane.terminal_owner.terminal.screens.active.cursor.style.flags.bold);
+}
+
+test "hydration seeds pending VT state before live output" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{
+        .cols = 5,
+        .rows = 1,
+    });
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+
+    try testing.expect(try viewer.receivedPanePending(1, .{ .captured = "\\033[1" }));
+    var suffix = "mX".*;
+    _ = viewer.next(.{ .tmux = .{ .output = .{
+        .pane_id = 1,
+        .data = &suffix,
+    } } });
+
+    const cell = pane.terminal_owner.terminal.screens.active.pages.getCell(.{
+        .screen = .{ .x = 0, .y = 0 },
+    }).?.cell;
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    try testing.expectEqual(@as(u21, 'X'), cell.codepoint());
+    try testing.expect(cell.style_id != 0);
+}
+
+test "hydration carries split UTF-8 past an empty pending capture" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{
+        .cols = 5,
+        .rows = 1,
+    });
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+
+    var prefix = [_]u8{0xE2};
+    _ = viewer.next(.{ .tmux = .{ .output = .{
+        .pane_id = 1,
+        .data = &prefix,
+    } } });
+    try testing.expect(try viewer.receivedPanePending(1, .{ .captured = "" }));
+
+    var suffix = [_]u8{ 0x82, 0xAC };
+    _ = viewer.next(.{ .tmux = .{ .output = .{
+        .pane_id = 1,
+        .data = &suffix,
+    } } });
+
+    const actual = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(actual);
+    try testing.expectEqualStrings("€", actual);
+}
+
+test "hydration command errors do not become terminal content" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{
+        .cols = 10,
+        .rows = 2,
+    });
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+
+    try viewer.queueCommands(&.{.{ .pane_history = .{
+        .id = 1,
+        .line_limit = null,
+    } }});
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var queued_actions: std.ArrayList(Viewer.Action) = .empty;
+    try viewer.appendQueuedCommandActionsWithAllocator(
+        &queued_actions,
+        arena.allocator(),
+    );
+
+    const actions = viewer.next(.{ .tmux = .{ .block_err = testClientBlock("no such pane") } });
+    try testing.expectEqual(1, actions.len);
+    try testing.expectEqual(1, actions[0].command.members.len);
+    try testing.expectEqualStrings("list-panes -s -F '#{pane_id}'", actions[0].command.members[0]);
+    try testing.expectEqual(Viewer.Pane.Phase.initial_hydrating, pane.phase);
+    try testing.expectEqual(1, pane.hydration_refusals);
+    try testing.expect(pane.awaiting_recheck);
+    const actual = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(actual);
+    try testing.expectEqualStrings("", actual);
+}
+
+test "direct viewer history reply too large asks for half the rows tmux has and says so" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{
+        .history_line_limit = 2_000,
+    });
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{
+        .cols = 10,
+        .rows = 2,
+    });
+    pane.history_size = 7;
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+
+    try viewer.queueCommands(&.{.{ .pane_history = .{
+        .id = 1,
+        .line_limit = 2_000,
+    } }});
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var queued_actions: std.ArrayList(Viewer.Action) = .empty;
+    try viewer.appendQueuedCommandActionsWithAllocator(
+        &queued_actions,
+        arena.allocator(),
+    );
+
+    const actions = viewer.next(.{ .tmux = .{ .block_overflow = .{
+        .meta = testClientBlock("").meta,
+        .is_error = false,
+        .head = "\\033[38;2;0;0;0",
+        .bytes = 1_800_000,
+    } } });
+    try testing.expectEqual(1, actions.len);
+    try testing.expectEqual(Viewer.HistoryTruncation{
+        .pane_id = 1,
+        .requested_rows = 7,
+        .kept_rows = 3,
+        .dropped_bytes = 1_800_000,
+    }, actions[0].history_truncated);
+    try testing.expectEqual(State.command_queue, viewer.state);
+    try testing.expectEqual(3, pane.history_line_limit.?);
+    try testing.expect(pane.stale);
+
+    var storage: [Viewer.hydration_command_capacity]Command = undefined;
+    const commands = viewer.paneHydrationCommands(1, pane, &storage);
+    try testing.expectEqual(3, commands[0].pane_history.line_limit.?);
+}
+
+test "direct viewer server block does not consume a command" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+
+    _ = viewer.next(.handshake_ok);
+    _ = viewer.next(.{ .tmux = .{ .session_changed = .{
+        .id = 1,
+        .name = "main",
+    } } });
+    try testing.expectEqual(2, viewer.sent_command_count);
+
+    var server_block = testClientBlock("server");
+    server_block.meta.flags = 0;
+    try testing.expectEqual(
+        0,
+        viewer.next(.{ .tmux = .{ .block_end = server_block } }).len,
+    );
+    try testing.expectEqual(2, viewer.sent_command_count);
+}
+
+test "direct viewer group error preserves later group" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+
+    try viewer.command_queue.ensureUnusedCapacity(testing.allocator, 3);
+    for ([_]bool{ false, true, true }, 0..) |group_end, i| {
+        const text = try testing.allocator.dupe(
+            u8,
+            if (i == 2) "later" else "group",
+        );
+        viewer.command_queue.appendAssumeCapacity(.{
+            .command = .{ .user = text },
+            .group_end = group_end,
+        });
+    }
+    viewer.sent_command_count = 3;
+
+    try testing.expectEqual(
+        0,
+        viewer.next(.{ .tmux = .{
+            .block_err = testClientBlock("failed"),
+        } }).len,
+    );
+    try testing.expectEqual(State.command_queue, viewer.state);
+    try testing.expectEqual(1, viewer.command_queue.len());
+    try testing.expectEqual(1, viewer.sent_command_count);
+
+    try testing.expectEqual(
+        0,
+        viewer.next(.{ .tmux = .{
+            .block_end = testClientBlock("ok"),
+        } }).len,
+    );
+    try testing.expect(viewer.command_queue.empty());
+    try testing.expectEqual(0, viewer.sent_command_count);
+}
+
+test "zoomed geometry follows visible layout" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+
+    const full_layout = "607b,83x44,0,0[83x22,0,0,0,83x21,0,23,1]";
+    try testViewer(&viewer, &.{
+        .{ .input = .handshake_ok },
+        .{
+            .input = .{ .tmux = .{ .session_changed = .{
+                .id = 1,
+                .name = "zoomed",
+            } } },
+            .contains_command = "display-message",
+        },
+        .{
+            .input = .{ .tmux = .{ .block_end = testClientBlock("3.1") } },
+        },
+        .{
+            .input = .{ .tmux = .{
+                .block_end = testClientBlock("$1 @0 1 %0 83 44 " ++ full_layout ++ " b7dd,83x44,0,0,0 shell"),
+            } },
+            .contains_tags = &.{ .windows, .command },
+            .check = (struct {
+                fn check(v: *Viewer, _: []const Viewer.Action) anyerror!void {
+                    try testing.expect(v.windows.items[0].is_zoomed);
+                    try testing.expectEqual(83, v.panes.get(0).?.terminal_owner.terminal.cols);
+                    try testing.expectEqual(44, v.panes.get(0).?.terminal_owner.terminal.rows);
+                    try testing.expectEqual(83, v.panes.get(1).?.terminal_owner.terminal.cols);
+                    try testing.expectEqual(21, v.panes.get(1).?.terminal_owner.terminal.rows);
+                }
+            }).check,
+        },
+    });
+
+    for (0..9) |index| {
+        const actions = viewer.next(.{ .tmux = .{ .block_end = testClientBlock("") } });
+        const expected_change: ?usize = switch (index) {
+            4 => 0,
+            8 => 1,
+            else => null,
+        };
+        if (expected_change) |id| {
+            try testing.expectEqual(1, actions.len);
+            try testing.expectEqual(id, actions[0].pane_changed.pane_id);
+        } else {
+            try testing.expectEqual(0, actions.len);
+        }
+    }
+
+    const pane_0 = viewer.panes.get(0).?;
+    const pane_1 = viewer.panes.get(1).?;
+    const terminal_0 = &pane_0.terminal_owner.terminal;
+    const terminal_1 = &pane_1.terminal_owner.terminal;
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane_0.phase);
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane_1.phase);
+
+    const actions = viewer.next(.{ .tmux = .{ .layout_change = .{
+        .window_id = 0,
+        .layout = full_layout,
+        .visible_layout = "b7de,83x44,0,0,1",
+        .raw_flags = "*",
+    } } });
+
+    // Zoom moved to pane 1 without a client resize from this Viewer, so both
+    // panes take the new geometry and go stale; only pane 1, now shown, is
+    // recaptured. tmux 3.1 can't pause a pane, so the recapture is the
+    // snapshot group itself. Hidden pane 0 waits until it's shown.
+    try testing.expectEqual(2, actions.len);
+    try testing.expect(actions[0] == .windows);
+    try testing.expect(actions[1] == .command);
+    try testing.expect(viewer.windows.items[0].is_zoomed);
+    try testing.expectEqual(1, viewer.windows.items[0].active_pane_id);
+    try testing.expectEqual(83, viewer.windows.items[0].width);
+    try testing.expectEqual(44, viewer.windows.items[0].height);
+    try testing.expectEqual(83, viewer.panes.get(0).?.terminal_owner.terminal.cols);
+    try testing.expectEqual(22, viewer.panes.get(0).?.terminal_owner.terminal.rows);
+    try testing.expectEqual(83, viewer.panes.get(1).?.terminal_owner.terminal.cols);
+    try testing.expectEqual(44, viewer.panes.get(1).?.terminal_owner.terminal.rows);
+    try testing.expectEqual(pane_0, viewer.panes.get(0).?);
+    try testing.expectEqual(pane_1, viewer.panes.get(1).?);
+    try testing.expectEqual(terminal_0, &viewer.panes.get(0).?.terminal_owner.terminal);
+    try testing.expectEqual(terminal_1, &viewer.panes.get(1).?.terminal_owner.terminal);
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane_0.phase);
+    try testing.expect(pane_0.stale);
+    try testing.expectEqual(Viewer.Pane.Phase.refreshing, pane_1.phase);
+
+    const successor_actions = viewer.next(.{ .tmux = .{ .layout_change = .{
+        .window_id = 0,
+        .layout = "9c1f,83x44,0,0{41x44,0,0,1,41x44,42,0,2}",
+        .visible_layout = "b7de,83x44,0,0,1",
+        .raw_flags = "*",
+    } } });
+    try testing.expect(successor_actions.len > 0);
+    try testing.expect(successor_actions[0] == .windows);
+    try testing.expect(!viewer.panes.contains(0));
+    try testing.expect(viewer.panes.contains(1));
+    try testing.expect(viewer.panes.contains(2));
+    try testing.expectEqual(1, viewer.windows.items[0].active_pane_id);
+
+    const duplicate_active = viewer.next(.{ .tmux = .{ .window_pane_changed = .{
+        .window_id = 0,
+        .pane_id = 1,
+    } } });
+    try testing.expectEqual(0, duplicate_active.len);
+}
+
+test "layout change" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
+    defer viewer.deinit();
+    var undiscovered_prefix = [_]u8{0xE2};
+
+    try testViewer(&viewer, &.{
+        // Initial startup
+        .{ .input = .handshake_ok },
+        .{
+            .input = .{ .tmux = .{ .session_changed = .{
+                .id = 1,
+                .name = "test",
+            } } },
+            .contains_command = "display-message",
+        },
+        // Receive version response, which triggers list-windows
+        .{
+            .input = .{ .tmux = .{ .block_end = testClientBlock("3.5a") } },
+        },
+        // Receive initial window layout with one pane
+        .{
+            .input = .{ .tmux = .{
+                .block_end = testClientBlock(
+                    \\$0 @0 1 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 shell
+                    ,
+                ),
+            } },
+            .contains_tags = &.{ .windows, .command },
+            .check = (struct {
+                fn check(v: *Viewer, _: []const Viewer.Action) anyerror!void {
+                    try testing.expectEqual(1, v.windows.items.len);
+                    try testing.expectEqual(1, v.panes.count());
+                    try testing.expect(v.panes.contains(0));
+                }
+            }).check,
+        },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } }, // pause-after reply
+        // Complete all capture-pane commands for pane 0 (primary and alternate)
+        // plus pane_state
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        // A partial layout notification cannot prove that output for an
+        // undiscovered pane is stale; only a full list-windows cut can.
+        .{
+            .input = .{ .tmux = .{ .output = .{
+                .pane_id = 99,
+                .data = &undiscovered_prefix,
+            } } },
+        },
+        // Now send a layout_change that splits into two panes
+        .{
+            .input = .{ .tmux = .{ .layout_change = .{
+                .window_id = 0,
+                .layout = "e07b,83x44,0,0[83x22,0,0,0,83x21,0,23,2]",
+                .visible_layout = "e07b,83x44,0,0[83x22,0,0,0,83x21,0,23,2]",
+                .raw_flags = "*",
+            } } },
+            .contains_tags = &.{.windows},
+            .check = (struct {
+                fn check(v: *Viewer, _: []const Viewer.Action) anyerror!void {
+                    // Should still have 1 window
+                    try testing.expectEqual(1, v.windows.items.len);
+                    // Should now have 2 panes (0 and 2)
+                    try testing.expectEqual(2, v.panes.count());
+                    try testing.expect(v.panes.contains(0));
+                    try testing.expect(v.panes.contains(2));
+                    // Commands should be queued for the new pane (4
+                    // capture-pane + 1 pane_state), and pane 0, which the
+                    // split resized, is recaptured starting with a pause.
+                    try testing.expectEqual(6, v.command_queue.len());
+                    try testing.expectEqual(
+                        Viewer.Pane.Phase.refresh_pausing,
+                        v.panes.get(0).?.phase,
+                    );
+                    try testing.expectEqual(1, v.untracked_utf8.get(99).?.len);
+                }
+            }).check,
+        },
+        .{
+            .input = .{ .tmux = .{ .exit = "" } },
+            .contains_tags = &.{.exit},
+        },
+    });
+}
+
+test "layout_change emits a new group while another group is pending" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+
+    try testViewer(&viewer, &.{
+        // Initial startup
+        .{ .input = .handshake_ok },
+        .{
+            .input = .{ .tmux = .{ .session_changed = .{
+                .id = 1,
+                .name = "test",
+            } } },
+            .contains_command = "display-message",
+        },
+        // Receive version response, which triggers list-windows
+        .{
+            .input = .{ .tmux = .{ .block_end = testClientBlock("3.5a") } },
+        },
+        // Receive initial window layout with one pane
+        .{
+            .input = .{ .tmux = .{
+                .block_end = testClientBlock(
+                    \\$0 @0 1 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 shell
+                    ,
+                ),
+            } },
+            .contains_tags = &.{ .windows, .command },
+            .check = (struct {
+                fn check(v: *Viewer, _: []const Viewer.Action) anyerror!void {
+                    try testing.expect(!v.command_queue.empty());
+                }
+            }).check,
+        },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } }, // pause-after reply
+        // Do NOT complete capture-pane commands. A new pane still produces an
+        // independent hydration group immediately.
+        .{
+            .input = .{ .tmux = .{ .layout_change = .{
+                .window_id = 0,
+                .layout = "e07b,83x44,0,0[83x22,0,0,0,83x21,0,23,2]",
+                .visible_layout = "e07b,83x44,0,0[83x22,0,0,0,83x21,0,23,2]",
+                .raw_flags = "*",
+            } } },
+            .contains_tags = &.{ .windows, .command },
+            .check = (struct {
+                fn check(v: *Viewer, actions: []const Viewer.Action) anyerror!void {
+                    try testing.expectEqual(2, v.panes.count());
+                    try testing.expectEqual(2, actions.len);
+                    try testing.expectEqual(v.command_queue.len(), v.sent_command_count);
+                }
+            }).check,
+        },
+        .{
+            .input = .{ .tmux = .{ .exit = "" } },
+            .contains_tags = &.{.exit},
+        },
+    });
+}
+
+test "layout_change returns command when queue was empty" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
+    defer viewer.deinit();
+
+    try testViewer(&viewer, &.{
+        // Initial startup
+        .{ .input = .handshake_ok },
+        .{
+            .input = .{ .tmux = .{ .session_changed = .{
+                .id = 1,
+                .name = "test",
+            } } },
+            .contains_command = "display-message",
+        },
+        // Receive version response, which triggers list-windows
+        .{
+            .input = .{ .tmux = .{ .block_end = testClientBlock("3.5a") } },
+        },
+        // Receive initial window layout with one pane
+        .{
+            .input = .{ .tmux = .{
+                .block_end = testClientBlock(
+                    \\$0 @0 1 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 shell
+                    ,
+                ),
+            } },
+            .contains_tags = &.{ .windows, .command },
+        },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } }, // pause-after reply
+        // Complete all capture-pane commands for pane 0
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        // Queue should now be empty
+        .{
+            .input = .{ .tmux = .{ .block_end = testClientBlock("") } },
+            .check = (struct {
+                fn check(v: *Viewer, _: []const Viewer.Action) anyerror!void {
+                    try testing.expect(v.command_queue.empty());
+                }
+            }).check,
+        },
+        // Now send a layout_change that splits into two panes.
+        // This should return a command action since we're queuing commands
+        // for the new pane and the queue was empty.
+        .{
+            .input = .{ .tmux = .{ .layout_change = .{
+                .window_id = 0,
+                .layout = "e07b,83x44,0,0[83x22,0,0,0,83x21,0,23,2]",
+                .visible_layout = "e07b,83x44,0,0[83x22,0,0,0,83x21,0,23,2]",
+                .raw_flags = "*",
+            } } },
+            .contains_tags = &.{ .windows, .command },
+            .check = (struct {
+                fn check(v: *Viewer, _: []const Viewer.Action) anyerror!void {
+                    try testing.expectEqual(2, v.panes.count());
+                    try testing.expect(!v.command_queue.empty());
+                }
+            }).check,
+        },
+        .{
+            .input = .{ .tmux = .{ .exit = "" } },
+            .contains_tags = &.{.exit},
+        },
+    });
+}
+
+fn seedWindowCloseTestViewer(viewer: *Viewer) !void {
+    viewer.state = .command_queue;
+    viewer.session_id = 42;
+    const initial_topology =
+        \\$42 @0 1 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 zero
+        \\$42 @1 0 %1 83 44 b7de,83x44,0,0,1 b7de,83x44,0,0,1 one
+    ;
+    {
+        var arena = viewer.action_arena.promote(viewer.alloc);
+        defer viewer.action_arena = arena.state;
+        var actions: std.ArrayList(Viewer.Action) = .empty;
+        try viewer.receivedListWindows(
+            arena.allocator(),
+            &actions,
+            initial_topology,
+        );
+    }
+    viewer.command_queue.clear();
+    viewer.sent_command_count = 0;
+}
+
+test "window rename replaces the owned name and publishes topology" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try seedWindowCloseTestViewer(&viewer);
+
+    var actions = viewer.next(.{ .tmux = .{ .window_renamed = .{
+        .id = 0,
+        .name = "editor window",
+    } } });
+    try testing.expectEqual(1, actions.len);
+    try testing.expect(actions[0] == .windows);
+    try testing.expectEqualStrings("editor window", viewer.windows.items[0].name);
+
+    actions = viewer.next(.{ .tmux = .{ .window_renamed = .{
+        .id = 0,
+        .name = "editor window",
+    } } });
+    try testing.expectEqual(0, actions.len);
+
+    actions = viewer.next(.{ .tmux = .{ .window_renamed = .{
+        .id = 0,
+        .name = "",
+    } } });
+    try testing.expectEqual(1, actions.len);
+    try testing.expectEqualStrings("", viewer.windows.items[0].name);
+
+    actions = viewer.next(.{ .tmux = .{ .window_renamed = .{
+        .id = 99,
+        .name = "unknown",
+    } } });
+    try testing.expectEqual(0, actions.len);
+}
+
+test "list-windows reconstructs multiline names without another command" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try seedWindowCloseTestViewer(&viewer);
+
+    try viewer.queueCommands(&.{.list_windows});
+    {
+        var arena = viewer.action_arena.promote(viewer.alloc);
+        defer viewer.action_arena = arena.state;
+        var queued_actions: std.ArrayList(Viewer.Action) = .empty;
+        try viewer.appendQueuedCommandActionsWithAllocator(
+            &queued_actions,
+            arena.allocator(),
+        );
+    }
+
+    const rich =
+        "$42 @0 1 %0 83 44 b7dd,83x44,0,0,0 " ++
+        "b7dd,83x44,0,0,0 editor\nworkspace\n\n" ++
+        "$42 @1 0 %1 83 44 b7de,83x44,0,0,1 " ++
+        "b7de,83x44,0,0,1 logs";
+    const actions = viewer.next(.{ .command_complete = .{ .success = rich } });
+    try testing.expectEqual(1, actions.len);
+    try testing.expect(actions[0] == .windows);
+    try testing.expectEqual(2, viewer.windows.items.len);
+    try testing.expectEqualStrings(
+        "editor\nworkspace\n",
+        viewer.windows.items[0].name,
+    );
+    try testing.expectEqualStrings("logs", viewer.windows.items[1].name);
+}
+
+test "invalid list-windows response fails without publishing topology" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try seedWindowCloseTestViewer(&viewer);
+
+    try viewer.queueCommands(&.{.list_windows});
+    {
+        var arena = viewer.action_arena.promote(viewer.alloc);
+        defer viewer.action_arena = arena.state;
+        var queued_actions: std.ArrayList(Viewer.Action) = .empty;
+        try viewer.appendQueuedCommandActionsWithAllocator(
+            &queued_actions,
+            arena.allocator(),
+        );
+    }
+
+    const actions = viewer.next(.{
+        .command_complete = .{ .success = "garbage" },
+    });
+    try testing.expectEqual(1, actions.len);
+    try testing.expect(actions[0] == .exit);
+    try testing.expectEqual(State.defunct, viewer.state);
+    try testing.expectEqual(2, viewer.windows.items.len);
+    try testing.expectEqualStrings("zero", viewer.windows.items[0].name);
+    try testing.expectEqualStrings("one", viewer.windows.items[1].name);
+}
+
+test "window_close lists the windows and the reply drops the closed one" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try seedWindowCloseTestViewer(&viewer);
+
+    // tmux(1): %window-close means the window closed. tmux 3.8 also sends it
+    // for move-window, so the window list is asked again rather than the
+    // window removed outright.
+    var actions = viewer.next(.{ .tmux = .{ .window_close = .{ .id = 1 } } });
+    try testing.expectEqual(1, actions.len);
+    try testing.expect(actions[0] == .command);
+    var lists_windows = false;
+    for (actions[0].command.members) |m| {
+        if (std.mem.startsWith(u8, m, "list-windows")) lists_windows = true;
+    }
+    try testing.expect(lists_windows);
+    try testing.expectEqual(1, viewer.command_queue.len());
+    try testing.expectEqual(2, viewer.windows.items.len);
+
+    actions = viewer.next(.{ .tmux = .{ .block_end = testClientBlock(
+        \\$42 @0 1 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 zero
+    ) } });
+    try testing.expectEqual(1, viewer.windows.items.len);
+    try testing.expectEqualStrings("zero", viewer.windows.items[0].name);
+    try testing.expectEqual(1, viewer.panes.count());
+    try testing.expect(viewer.command_queue.empty());
+}
+
+test "window_close for a window still in the session keeps it" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try seedWindowCloseTestViewer(&viewer);
+
+    _ = viewer.next(.{ .tmux = .{ .window_close = .{ .id = 1 } } });
+    _ = viewer.next(.{ .tmux = .{ .block_end = testClientBlock(
+        \\$42 @0 1 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 zero
+        \\$42 @1 0 %1 83 44 b7de,83x44,0,0,1 b7de,83x44,0,0,1 one
+    ) } });
+    try testing.expectEqual(2, viewer.windows.items.len);
+    try testing.expectEqual(2, viewer.panes.count());
+}
+
+test "unlinked_window_close removes once without commands" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try seedWindowCloseTestViewer(&viewer);
+
+    var actions = viewer.next(.{ .tmux = .{ .unlinked_window_close = .{ .id = 1 } } });
+    try testing.expectEqual(1, actions.len);
+    try testing.expect(actions[0] == .windows);
+    try testing.expectEqual(1, viewer.windows.items.len);
+    try testing.expectEqual(0, viewer.windows.items[0].id);
+    try testing.expectEqual(1, viewer.panes.count());
+    try testing.expect(viewer.panes.contains(0));
+    try testing.expect(!viewer.panes.contains(1));
+    try testing.expectEqual(0, viewer.command_queue.len());
+    try testing.expectEqual(0, viewer.sent_command_count);
+
+    actions = viewer.next(.{ .tmux = .{ .unlinked_window_close = .{ .id = 1 } } });
+    try testing.expectEqual(0, actions.len);
+    try testing.expectEqual(1, viewer.windows.items.len);
+    try testing.expectEqual(1, viewer.panes.count());
+    try testing.expectEqual(0, viewer.command_queue.len());
+}
+
+test "session active-window change precedes unlinked_window_close" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try seedWindowCloseTestViewer(&viewer);
+
+    var actions = viewer.next(.{ .tmux = .{ .session_window_changed = .{
+        .session_id = 42,
+        .window_id = 1,
+    } } });
+    try testing.expectEqual(1, actions.len);
+    try testing.expect(actions[0] == .windows);
+    try testing.expect(!viewer.windows.items[0].is_active);
+    try testing.expect(viewer.windows.items[1].is_active);
+
+    actions = viewer.next(.{ .tmux = .{ .unlinked_window_close = .{ .id = 0 } } });
+    try testing.expectEqual(1, actions.len);
+    try testing.expect(actions[0] == .windows);
+    try testing.expectEqual(1, viewer.windows.items.len);
+    try testing.expectEqual(1, viewer.windows.items[0].id);
+    try testing.expect(viewer.windows.items[0].is_active);
+    try testing.expectEqual(1, viewer.panes.count());
+    try testing.expect(viewer.panes.contains(1));
+    try testing.expectEqual(0, viewer.command_queue.len());
+}
+
+test "unlinked_window_close preserves an in-flight command group" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try seedWindowCloseTestViewer(&viewer);
+
+    try viewer.queueCommands(&.{.list_windows});
+    {
+        var actions: std.ArrayList(Viewer.Action) = .empty;
+        try viewer.appendQueuedCommandActions(&actions);
+    }
+    try testing.expectEqual(1, viewer.command_queue.len());
+    try testing.expectEqual(1, viewer.sent_command_count);
+
+    const actions = viewer.next(.{ .tmux = .{ .unlinked_window_close = .{ .id = 1 } } });
+    try testing.expectEqual(1, actions.len);
+    try testing.expect(actions[0] == .windows);
+    for (actions) |action| try testing.expect(action != .command);
+    try testing.expectEqual(1, viewer.command_queue.len());
+    try testing.expectEqual(1, viewer.sent_command_count);
+}
+
+test "window_add queues list_windows when queue empty" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
+    defer viewer.deinit();
+
+    try testViewer(&viewer, &.{
+        // Initial startup
+        .{ .input = .handshake_ok },
+        .{
+            .input = .{ .tmux = .{ .session_changed = .{
+                .id = 1,
+                .name = "test",
+            } } },
+            .contains_command = "display-message",
+        },
+        // Receive version response, which triggers list-windows
+        .{
+            .input = .{ .tmux = .{ .block_end = testClientBlock("3.5a") } },
+        },
+        // Receive initial window layout with one pane
+        .{
+            .input = .{ .tmux = .{
+                .block_end = testClientBlock(
+                    \\$0 @0 1 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 shell
+                    ,
+                ),
+            } },
+            .contains_tags = &.{ .windows, .command },
+        },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } }, // pause-after reply
+        // Complete all capture-pane commands for pane 0
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        // Queue should now be empty
+        .{
+            .input = .{ .tmux = .{ .block_end = testClientBlock("") } },
+            .check = (struct {
+                fn check(v: *Viewer, _: []const Viewer.Action) anyerror!void {
+                    try testing.expect(v.command_queue.empty());
+                }
+            }).check,
+        },
+        // Now send window_add - should trigger list-windows command
+        .{
+            .input = .{ .tmux = .{ .window_add = .{ .id = 1 } } },
+            .contains_command = "list-windows",
+            .check = (struct {
+                fn check(v: *Viewer, _: []const Viewer.Action) anyerror!void {
+                    // Command queue should have list_windows
+                    try testing.expect(!v.command_queue.empty());
+                    try testing.expectEqual(1, v.command_queue.len());
+                }
+            }).check,
+        },
+        .{
+            .input = .{ .tmux = .{ .exit = "" } },
+            .contains_tags = &.{.exit},
+        },
+    });
+}
+
+test "window_add emits list_windows while another group is pending" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
+    defer viewer.deinit();
+
+    try testViewer(&viewer, &.{
+        // Initial startup
+        .{ .input = .handshake_ok },
+        .{
+            .input = .{ .tmux = .{ .session_changed = .{
+                .id = 1,
+                .name = "test",
+            } } },
+            .contains_command = "display-message",
+        },
+        // Receive version response, which triggers list-windows
+        .{
+            .input = .{ .tmux = .{ .block_end = testClientBlock("3.5a") } },
+        },
+        // Receive initial window layout with one pane
+        .{
+            .input = .{ .tmux = .{
+                .block_end = testClientBlock(
+                    \\$0 @0 1 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 shell
+                    ,
+                ),
+            } },
+            .contains_tags = &.{ .windows, .command },
+            .check = (struct {
+                fn check(v: *Viewer, _: []const Viewer.Action) anyerror!void {
+                    // Queue should have capture-pane commands
+                    try testing.expect(!v.command_queue.empty());
+                }
+            }).check,
+        },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } }, // pause-after reply
+        // Do NOT complete capture-pane commands. The independent window
+        // refresh is still emitted immediately.
+        .{
+            .input = .{ .tmux = .{ .window_add = .{ .id = 1 } } },
+            .contains_command = "list-windows",
+            .check = (struct {
+                fn check(v: *Viewer, actions: []const Viewer.Action) anyerror!void {
+                    try testing.expectEqual(1, actions.len);
+                    try testing.expectEqual(v.command_queue.len(), v.sent_command_count);
+                }
+            }).check,
+        },
+        // Finish hydration. The already-emitted window refresh is not emitted
+        // a second time.
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{ .input = .{ .tmux = .{ .block_end = testClientBlock("") } } },
+        .{
+            .input = .{ .tmux = .{ .block_end = testClientBlock("") } },
+            .check = (struct {
+                fn check(_: *Viewer, actions: []const Viewer.Action) anyerror!void {
+                    try testing.expectEqual(1, actions.len);
+                    try testing.expectEqual(0, actions[0].pane_changed.pane_id);
+                }
+            }).check,
+        },
+        .{
+            .input = .{ .tmux = .{ .exit = "" } },
+            .contains_tags = &.{.exit},
+        },
+    });
+}
+
+test "alternate pane hydration restores canonical screens" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{
+        .cols = 20,
+        .rows = 4,
+    });
+    viewer.panes.put(testing.allocator, 7, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+
+    _ = try viewer.receivedPaneState(
+        null,
+        "%7;20;4;5;2;1;bar;;1;1;3;1;0;1;0;0;1;0;0;0;0;0;1;1;3;8,16;nvim;/work/editor",
+    );
+    try testing.expectEqual(5, pane.cursor.?.x);
+    try testing.expectEqual(2, pane.cursor.?.y);
+    try viewer.receivedPaneHistory(7, "older");
+    try viewer.receivedPaneSavedVisible(7, "primary");
+    try viewer.receivedPaneVisible(7, "alternate\nsecond");
+    try testing.expectEqual(5, pane.cursor.?.x);
+    try testing.expectEqual(2, pane.cursor.?.y);
+    try testing.expect(try viewer.receivedPanePending(7, .{ .captured = "" }));
+
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    try testing.expectEqual(ScreenSet.Key.alternate, pane.active_screen);
+    try testing.expectEqual(pane.terminal_owner.terminal.screens.get(.alternate).?, pane.terminal_owner.terminal.screens.active);
+    try testing.expectEqual(5, pane.terminal_owner.terminal.screens.active.cursor.x);
+    try testing.expectEqual(2, pane.terminal_owner.terminal.screens.active.cursor.y);
+    try testing.expectEqual(3, pane.terminal_owner.terminal.screens.get(.primary).?.cursor.x);
+    try testing.expectEqual(1, pane.terminal_owner.terminal.screens.get(.primary).?.cursor.y);
+    try testing.expect(pane.terminal_owner.terminal.modes.get(.origin));
+
+    const primary = try pane.terminal_owner.terminal.screens.get(.primary).?.dumpStringAlloc(
+        testing.allocator,
+        .{ .active = .{} },
+    );
+    defer testing.allocator.free(primary);
+    try testing.expectEqualStrings("primary", primary);
+
+    const alternate = try pane.terminal_owner.terminal.screens.get(.alternate).?.dumpStringAlloc(
+        testing.allocator,
+        .{ .active = .{} },
+    );
+    defer testing.allocator.free(alternate);
+    try testing.expectEqualStrings("alternate\nsecond", alternate);
+}
+
+test "visible snapshot preserves styled trailing cells" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{
+        .cols = 5,
+        .rows = 1,
+    });
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+
+    try viewer.receivedPaneVisible(1, "\x1b[41mABC  ");
+    try testing.expect(try viewer.receivedPanePending(1, .{ .captured = "" }));
+
+    const screen = pane.terminal_owner.terminal.screens.active;
+    const first = screen.pages.getCell(.{ .screen = .{ .x = 0, .y = 0 } }).?.cell;
+    const last = screen.pages.getCell(.{ .screen = .{ .x = 4, .y = 0 } }).?.cell;
+    try testing.expect(first.style_id != 0);
+    try testing.expectEqual(first.style_id, last.style_id);
+}
+
+test "history capture style does not seed visible snapshot blanks" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{
+        .cols = 5,
+        .rows = 2,
+    });
+    pane.has_history = true;
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+
+    try viewer.receivedPaneHistory(1, "\x1b[48;2;30;30;30mH");
+    try viewer.receivedPaneVisible(1, "A");
+
+    const screen = pane.terminal_owner.terminal.screens.active;
+    const written = screen.pages.getCell(.{ .active = .{ .x = 0, .y = 0 } }).?.cell;
+    const trailing = screen.pages.getCell(.{ .active = .{ .x = 1, .y = 0 } }).?.cell;
+    const blank = screen.pages.getCell(.{ .active = .{ .x = 0, .y = 1 } }).?.cell;
+    try testing.expectEqual(@as(u21, 'A'), written.codepoint());
+    try testing.expect(trailing.isZero());
+    try testing.expect(blank.isZero());
+}
+
+test "pane refresh is atomic when transport submission fails" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{
+        .cols = 10,
+        .rows = 2,
+    });
+    pane.phase = .live;
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+
+    const Reject = struct {
+        pane: *Viewer.Pane,
+
+        pub fn submitPaneRefresh(
+            self: @This(),
+            members: []const []const u8,
+        ) !void {
+            try testing.expectEqual(Viewer.Pane.Phase.refreshing, self.pane.phase);
+            try testing.expectEqual(5, members.len);
+            return error.OutOfMemory;
+        }
+    };
+
+    try testing.expectError(
+        error.OutOfMemory,
+        viewer.refreshPane(1, Reject{ .pane = pane }),
+    );
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    try testing.expect(viewer.command_queue.empty());
+    try testing.expectEqual(0, viewer.sent_command_count);
+}
+
+test "targeted pane refresh preserves protocol state and isolates concurrent groups" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+
+    const pane_1 = try Viewer.Pane.init(testing.io, testing.allocator, .{
+        .cols = 10,
+        .rows = 2,
+    });
+    pane_1.phase = .live;
+    viewer.panes.put(testing.allocator, 1, pane_1) catch |err| {
+        pane_1.deinit(testing.allocator);
+        return err;
+    };
+    const pane_2 = try Viewer.Pane.init(testing.io, testing.allocator, .{
+        .cols = 11,
+        .rows = 2,
+    });
+    pane_2.phase = .live;
+    viewer.panes.put(testing.allocator, 2, pane_2) catch |err| {
+        pane_2.deinit(testing.allocator);
+        return err;
+    };
+
+    const expected_background: RGB = .{ .r = 10, .g = 11, .b = 12 };
+    const expected_palette: RGB = .{ .r = 13, .g = 14, .b = 15 };
+    {
+        const t = &pane_1.terminal_owner.terminal;
+        try t.printString("stale-one");
+        try t.setTitle("pane title");
+        try t.setPwd("file:///work");
+        t.colors.background.set(expected_background);
+        t.colors.palette.set(3, expected_palette);
+        pane_1.stream.nextSlice("\x1b[31");
+        t.screens.active.kitty_keyboard.push(.{
+            .disambiguate = true,
+            .report_events = false,
+            .report_alternates = true,
+            .report_all = true,
+            .report_associated = true,
+        });
+    }
+    try pane_2.terminal_owner.terminal.printString("stale-two");
+    const expected_keyboard = pane_1.terminal_owner.terminal
+        .screens.active.kitty_keyboard.current().int();
+
+    const Accept = struct {
+        expected_id: usize,
+
+        pub fn submitPaneRefresh(
+            self: @This(),
+            members: []const []const u8,
+        ) !void {
+            try testing.expectEqual(5, members.len);
+            var target: [32]u8 = undefined;
+            const prefix = try std.fmt.bufPrint(
+                &target,
+                "display-message -p -t %{d} -F ",
+                .{self.expected_id},
+            );
+            try testing.expect(std.mem.startsWith(u8, members[0], prefix));
+            try testing.expect(std.mem.containsAtLeast(
+                u8,
+                members[0],
+                1,
+                "#{pane_width};#{pane_height}",
+            ));
+            try testing.expect(std.mem.startsWith(u8, members[1], "capture-pane -p -e -N -q -S -"));
+            try testing.expect(std.mem.startsWith(u8, members[2], "capture-pane -p -e -N -a"));
+            try testing.expect(std.mem.startsWith(u8, members[3], "capture-pane -p -e -N -q"));
+            try testing.expect(std.mem.startsWith(u8, members[4], "capture-pane -p -P -C"));
+        }
+    };
+
+    try viewer.refreshPane(1, Accept{ .expected_id = 1 });
+    try viewer.refreshPane(2, Accept{ .expected_id = 2 });
+    try testing.expectEqual(Viewer.Pane.Phase.refreshing, pane_1.phase);
+    try testing.expectEqual(Viewer.Pane.Phase.refreshing, pane_2.phase);
+
+    // A later global state query for newly discovered panes must not mutate
+    // either already-refreshing terminal.
+    _ = try viewer.receivedPaneState(
+        null,
+        "%1;5;1;0;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;0;;0;one",
+    );
+    try testing.expectEqual(10, pane_1.terminal_owner.terminal.cols);
+    try testing.expectEqual(11, pane_2.terminal_owner.terminal.cols);
+
+    _ = try viewer.receivedPaneState(
+        1,
+        "%1;12;3;0;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;8;0;one",
+    );
+
+    // The shown terminal changes only once the whole snapshot is in.
+    try testing.expectEqual(10, pane_1.terminal_owner.terminal.cols);
+    const kept_contents = try pane_1.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(kept_contents);
+    try testing.expectEqualStrings("stale-one", kept_contents);
+
+    try testing.expect(try viewer.receivedPanePending(1, .{ .captured = "" }));
+    try testing.expectEqual(12, pane_1.terminal_owner.terminal.cols);
+    try testing.expectEqual(3, pane_1.terminal_owner.terminal.rows);
+    try testing.expectEqual(11, pane_2.terminal_owner.terminal.cols);
+    const refreshed_contents = try pane_1.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(refreshed_contents);
+    try testing.expectEqualStrings("", refreshed_contents);
+    try testing.expectEqualStrings("pane title", pane_1.terminal_owner.terminal.getTitle().?);
+    try testing.expectEqualStrings("file:///work", pane_1.terminal_owner.terminal.getPwd().?);
+    try testing.expectEqual(expected_background, pane_1.terminal_owner.terminal.colors.background.get().?);
+    try testing.expectEqual(expected_palette, pane_1.terminal_owner.terminal.colors.palette.current[3]);
+    try testing.expectEqual(
+        expected_keyboard,
+        pane_1.terminal_owner.terminal.screens.active.kitty_keyboard.current().int(),
+    );
+    try testing.expect(pane_1.terminal_owner.terminal.tabstops.get(8));
+    try testing.expect(!pane_1.terminal_owner.terminal.tabstops.get(7));
+    pane_1.stream.nextSlice("mX");
+    const parser_reset_contents = try pane_1.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(parser_reset_contents);
+    try testing.expectEqualStrings("mX", parser_reset_contents);
+
+    _ = try viewer.receivedPaneState(
+        2,
+        "%2;14;4;0;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;3;8;1;two",
+    );
+    try testing.expect(try viewer.receivedPanePending(2, .{ .captured = "" }));
+    try testing.expectEqual(14, pane_2.terminal_owner.terminal.cols);
+    try testing.expectEqual(4, pane_2.terminal_owner.terminal.rows);
+}
+
+fn testResizeWindow(id: usize, layout_str: []const u8, active: bool) !Viewer.Window {
+    var arena = ArenaAllocator.init(testing.allocator);
+    errdefer arena.deinit();
+    const layout = try Layout.parseWithChecksum(arena.allocator(), layout_str);
+    return .{
+        .id = id,
+        .name = "",
+        .width = layout.width,
+        .height = layout.height,
+        .is_zoomed = false,
+        .is_active = active,
+        .active_pane_id = 0,
+        .layout_arena = arena.state,
+        .layout = layout,
+        .visible_layout = layout,
+    };
+}
+
+fn testResizePane(
+    viewer: *Viewer,
+    id: usize,
+    rows: size.CellCountInt,
+    bytes: []const u8,
+) !*Viewer.Pane {
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{
+        .cols = 20,
+        .rows = rows,
+        .max_scrollback_bytes = 1_000_000,
+    });
+    pane.phase = .live;
+    pane.layout_cols = 20;
+    pane.layout_rows = rows;
+    viewer.panes.put(testing.allocator, id, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+    pane.stream.nextSlice(bytes);
+    return pane;
+}
+
+const TestAcceptResize = struct {
+    pub fn submitClientResize(_: @This(), members: []const []const u8) !void {
+        try testing.expectEqual(3, members.len);
+        try testing.expect(std.mem.startsWith(u8, members[0], "list-panes -s -F '#{pane_id};"));
+        try testing.expect(std.mem.startsWith(u8, members[1], "refresh-client -C "));
+        try testing.expectEqualStrings(members[0], members[2]);
+    }
+};
+
+fn testComplete(viewer: *Viewer, body: []const u8) []const Viewer.Action {
+    return viewer.next(.{ .command_complete = .{ .success = body } });
+}
+
+fn testOutput(viewer: *Viewer, pane_id: usize, comptime data: []const u8) void {
+    var buffer: [data.len]u8 = data[0..data.len].*;
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = pane_id, .data = &buffer } } });
+}
+
+/// The first command group with a member containing `needle`.
+fn testCommandContaining(actions: []const Viewer.Action, needle: []const u8) ?Viewer.CommandGroup {
+    for (actions) |action| switch (action) {
+        .command => |group| for (group.members) |m| {
+            if (std.mem.indexOf(u8, m, needle) != null) return group;
+        },
+        else => {},
+    };
+    return null;
+}
+
+fn testCommandWith(actions: []const Viewer.Action, member: []const u8) ?Viewer.CommandGroup {
+    for (actions) |action| switch (action) {
+        .command => |group| for (group.members) |m| {
+            if (std.mem.eql(u8, m, member)) return group;
+        },
+        else => {},
+    };
+    return null;
+}
+
+test "client resize applies tmux's row rules in place" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    try viewer.windows.append(testing.allocator, try testResizeWindow(1, "9ede,20x10,0,0,1", true));
+    const pane = try testResizePane(
+        &viewer,
+        1,
+        10,
+        "L0\r\nL1\r\nL2\r\nL3\r\nL4\x1b[7;1HF6\r\nF7\r\nF8\r\nF9\x1b[6;1H",
+    );
+
+    try viewer.setClientSize(.{ .columns = 20, .rows = 6 }, TestAcceptResize{});
+
+    // A size asked for while the resize is in flight waits for its reply.
+    try viewer.setClientSize(.{ .columns = 20, .rows = 10 }, TestAcceptResize{});
+    try testing.expectEqual(Viewer.ClientSize{ .columns = 20, .rows = 10 }, viewer.resize_pending.?);
+
+    _ = testComplete(&viewer, "%1;20;10;0;5;0;0;9ede,20x10,0,0,1;9ede,20x10,0,0,1");
+    _ = testComplete(&viewer, "");
+    const actions = testComplete(&viewer, "%1;20;6;0;5;0;0;f15e,20x6,0,0,1;f15e,20x6,0,0,1");
+
+    // tmux deleted the four rows below the cursor and moved nothing into
+    // history; the mirror matches.
+    const t = &pane.terminal_owner.terminal;
+    try testing.expectEqual(6, t.rows);
+    try testing.expectEqual(0, resize.localHistory(t));
+    const contents = try t.plainString(testing.allocator);
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("L0\nL1\nL2\nL3\nL4", contents);
+    try testing.expect(!pane.stale);
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+
+    // The pending size goes out with the reply's actions.
+    try testing.expect(testCommandWith(actions, "refresh-client -C 20x10") != null);
+    try testing.expect(viewer.resize_inflight != null);
+    try testing.expect(viewer.resize_pending == null);
+}
+
+test "pane changes report the render holds a pane's output begins" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try addTestPane(&viewer);
+    pane.phase = .live;
+
+    const steps = [_]struct { data: []const u8, held: bool, generation: u64 }{
+        // The output leaves a hold on.
+        .{ .data = "\\033[?2026hA", .held = true, .generation = 1 },
+        // Setting the mode during a hold begins no new hold.
+        .{ .data = "\\033[?2026hB", .held = true, .generation = 1 },
+        .{ .data = "C\\033[?2026l", .held = false, .generation = 1 },
+        // A whole frame within one output.
+        .{ .data = "\\033[?2026hD\\033[?2026l", .held = false, .generation = 2 },
+        // A frame ends and the next begins within one output: a new hold,
+        // and the renderer never sees the pane released.
+        .{ .data = "\\033[?2026hE\\033[?2026l\\033[?2026hF", .held = true, .generation = 4 },
+    };
+    for (steps) |step| {
+        var buffer: [64]u8 = undefined;
+        @memcpy(buffer[0..step.data.len], step.data);
+        const actions = viewer.next(.{ .tmux = .{ .output = .{
+            .pane_id = 1,
+            .data = buffer[0..step.data.len],
+        } } });
+        try testing.expectEqual(1, actions.len);
+        try testing.expectEqual(Viewer.PaneChange{
+            .pane_id = 1,
+            .render_hold = step.held,
+            .render_hold_generation = step.generation,
+        }, actions[0].pane_changed);
+    }
+}
+
+test "ending a pane's render hold resets synchronized output" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try addTestPane(&viewer);
+    pane.phase = .live;
+    testOutput(&viewer, 1, "\\033[?2026hA");
+    try testing.expect(pane.terminal_owner.terminal.modes.get(.synchronized_output));
+
+    pane.endRenderHold();
+    try testing.expect(!pane.terminal_owner.terminal.modes.get(.synchronized_output));
+    var more = "B".*;
+    const actions = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &more } } });
+    try testing.expectEqual(1, actions.len);
+    try testing.expectEqual(Viewer.PaneChange{
+        .pane_id = 1,
+        .render_hold = false,
+        .render_hold_generation = 1,
+    }, actions[0].pane_changed);
+}
+
+test "a resize applied in place reports the render hold it ended" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    try viewer.windows.append(testing.allocator, try testResizeWindow(1, "9ede,20x10,0,0,1", true));
+    const pane = try testResizePane(
+        &viewer,
+        1,
+        10,
+        "L0\r\nL1\r\nL2\r\nL3\r\nL4\x1b[7;1HF6\r\nF7\r\nF8\r\nF9\x1b[6;1H\x1b[?2026h",
+    );
+    try testing.expect(pane.terminal_owner.terminal.modes.get(.synchronized_output));
+
+    try viewer.setClientSize(.{ .columns = 20, .rows = 6 }, TestAcceptResize{});
+    _ = testComplete(&viewer, "%1;20;10;0;5;0;0;9ede,20x10,0,0,1;9ede,20x10,0,0,1");
+    _ = testComplete(&viewer, "");
+    const actions = testComplete(&viewer, "%1;20;6;0;5;0;0;f15e,20x6,0,0,1;f15e,20x6,0,0,1");
+
+    try testing.expect(!pane.stale);
+    try testing.expectEqual(6, pane.terminal_owner.terminal.rows);
+    const change = for (actions) |action| switch (action) {
+        .pane_changed => |c| break c,
+        else => {},
+    } else return error.TestExpectedPaneChange;
+    try testing.expectEqual(Viewer.PaneChange{
+        .pane_id = 1,
+        .render_hold = false,
+        .render_hold_generation = 1,
+    }, change);
+}
+
+test "a resize the mirror can't follow reports the render hold it ended" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    try viewer.windows.append(testing.allocator, try testResizeWindow(1, "9ede,20x10,0,0,1", true));
+    const pane = try testResizePane(&viewer, 1, 10, "L0\r\nL1\x1b[?2026h");
+
+    // tmux's cursor before the resize isn't the mirror's.
+    try viewer.setClientSize(.{ .columns = 20, .rows = 6 }, TestAcceptResize{});
+    _ = testComplete(&viewer, "%1;20;10;7;7;0;0;9ede,20x10,0,0,1;9ede,20x10,0,0,1");
+    _ = testComplete(&viewer, "");
+    const actions = testComplete(&viewer, "%1;20;6;7;5;0;0;f15e,20x6,0,0,1;f15e,20x6,0,0,1");
+
+    // The shown pane is recaptured at once.
+    try testing.expect(testCommandWith(actions, "refresh-client -A '%1:pause'") != null);
+    try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, pane.phase);
+    try testing.expectEqual(6, pane.terminal_owner.terminal.rows);
+    const change = for (actions) |action| switch (action) {
+        .pane_changed => |c| break c,
+        else => {},
+    } else return error.TestExpectedPaneChange;
+    try testing.expectEqual(Viewer.PaneChange{
+        .pane_id = 1,
+        .render_hold = false,
+        .render_hold_generation = 1,
+    }, change);
+}
+
+test "a recaptured pane's new stream keeps counting render holds" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testAlternateRecapture(&viewer);
+    _ = testFinishAlternateRecapture(&viewer, "N0\nN1");
+    _ = testComplete(&viewer, "");
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    const before = pane.render_hold_generation;
+
+    var hold = "\\033[?2026hX".*;
+    const actions = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &hold } } });
+    try testing.expectEqual(1, actions.len);
+    try testing.expect(actions[0].pane_changed.render_hold);
+    try testing.expectEqual(before + 1, actions[0].pane_changed.render_hold_generation);
+}
+
+test "client resize keeps panes in place when tmux's layout notifications follow the reply" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    try viewer.windows.append(testing.allocator, try testResizeWindow(1, "9ede,20x10,0,0,1", false));
+    try viewer.windows.append(testing.allocator, try testResizeWindow(2, "9edf,20x10,0,0,2", true));
+    const hidden = try testResizePane(&viewer, 1, 10, "a");
+    const shown = try testResizePane(&viewer, 2, 10, "b");
+
+    try viewer.setClientSize(.{ .columns = 20, .rows = 6 }, TestAcceptResize{});
+    _ = testComplete(&viewer, "%1;20;10;1;0;0;0;9ede,20x10,0,0,1;9ede,20x10,0,0,1\n" ++
+        "%2;20;10;1;0;0;0;9edf,20x10,0,0,2;9edf,20x10,0,0,2");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "%1;20;6;1;0;0;0;f15e,20x6,0,0,1;f15e,20x6,0,0,1\n" ++
+        "%2;20;6;1;0;0;0;f15f,20x6,0,0,2;f15f,20x6,0,0,2");
+
+    // tmux's notification for each window arrives after the reply, the
+    // shown window's last.
+    const first = viewer.next(.{ .tmux = .{ .layout_change = .{
+        .window_id = 1,
+        .layout = "f15e,20x6,0,0,1",
+        .visible_layout = "f15e,20x6,0,0,1",
+        .raw_flags = "-",
+    } } });
+    for (first) |action| try testing.expect(action != .command);
+    for ([_]*Viewer.Pane{ hidden, shown }) |pane| {
+        try testing.expect(!pane.stale);
+        try testing.expectEqual(6, pane.terminal_owner.terminal.rows);
+    }
+}
+
+fn expectLayoutPanesTracked(viewer: *const Viewer, layout: Layout) !void {
+    switch (layout.content) {
+        .pane => |id| try testing.expect(viewer.panes.contains(id)),
+        .horizontal, .vertical => |children| for (children) |child| {
+            try expectLayoutPanesTracked(viewer, child);
+        },
+    }
+}
+
+test "client resize tracks a pane its samples show before its layout change" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{ .pause_before_hydration = false });
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    try viewer.windows.append(testing.allocator, try testResizeWindow(0, "9edd,20x10,0,0,0", true));
+    _ = try testResizePane(&viewer, 0, 10, "");
+
+    // tmux 3.5a, `split-window -d` and the resize read in one write: tmux
+    // runs both before notifying the split, so both samples already hold
+    // the new pane %1 and its %layout-change follows the reply.
+    try viewer.setClientSize(.{ .columns = 20, .rows = 6 }, TestAcceptResize{});
+    _ = testComplete(&viewer, "%0;20;5;8;0;0;0;3962,20x10,0,0[20x5,0,0,0,20x4,0,6,1];\n" ++
+        "%1;20;4;0;0;0;0;;");
+    _ = testComplete(&viewer, "");
+    const actions = testComplete(&viewer, "%0;20;3;8;0;0;0;77f5,20x6,0,0[20x3,0,0,0,20x2,0,4,1];\n" ++
+        "%1;20;2;0;0;0;0;;");
+
+    for (viewer.windows.items) |window| try expectLayoutPanesTracked(&viewer, window.layout);
+    try testing.expectEqual(Viewer.Pane.Phase.initial_hydrating, viewer.panes.get(1).?.phase);
+    try testing.expect(testCommandWith(actions, "capture-pane -p -P -C -t %1") != null);
+
+    const notified = viewer.next(.{ .tmux = .{ .layout_change = .{
+        .window_id = 0,
+        .layout = "77f5,20x6,0,0[20x3,0,0,0,20x2,0,4,1]",
+        .visible_layout = "77f5,20x6,0,0[20x3,0,0,0,20x2,0,4,1]",
+        .raw_flags = "*",
+    } } });
+    try testing.expect(testCommandWith(notified, "capture-pane -p -P -C -t %1") == null);
+}
+
+test "client resize follows panes whose sample line has no layout" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    try viewer.windows.append(testing.allocator, try testResizeWindow(
+        1,
+        "b972,20x10,0,0[20x5,0,0,1,20x4,0,6,2]",
+        true,
+    ));
+    const top = try testResizePane(&viewer, 1, 5, "");
+    const bottom = try testResizePane(&viewer, 2, 4, "");
+
+    // tmux prints the window's layout once, on its top-left pane.
+    try viewer.setClientSize(.{ .columns = 20, .rows = 6 }, TestAcceptResize{});
+    _ = testComplete(&viewer, "%1;20;5;0;0;0;0;b972,20x10,0,0[20x5,0,0,1,20x4,0,6,2];\n" ++
+        "%2;20;4;0;0;0;0;;");
+    _ = testComplete(&viewer, "");
+    const actions = testComplete(&viewer, "%1;20;3;0;0;0;0;f805,20x6,0,0[20x3,0,0,1,20x2,0,4,2];\n" ++
+        "%2;20;2;0;0;0;0;;");
+
+    for (actions) |action| try testing.expect(action != .command);
+    try testing.expectEqual(3, top.terminal_owner.terminal.rows);
+    try testing.expectEqual(2, bottom.terminal_owner.terminal.rows);
+    try testing.expect(!top.stale and !bottom.stale);
+    try testing.expectEqual(6, viewer.windows.items[0].height);
+    try testing.expect(!viewer.windows.items[0].is_zoomed);
+}
+
+test "client resize recaptures panes whose output may have passed the reply" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    try viewer.windows.append(testing.allocator, try testResizeWindow(1, "9ede,20x10,0,0,1", true));
+    try viewer.windows.append(testing.allocator, try testResizeWindow(2, "9edf,20x10,0,0,2", false));
+    const shown = try testResizePane(&viewer, 1, 10, "");
+    const hidden = try testResizePane(&viewer, 2, 10, "");
+
+    try viewer.setClientSize(.{ .columns = 20, .rows = 6 }, TestAcceptResize{});
+    testOutput(&viewer, 1, "a");
+    testOutput(&viewer, 2, "b");
+    _ = testComplete(&viewer, "%1;20;10;1;0;0;0;9ede,20x10,0,0,1;9ede,20x10,0,0,1\n" ++
+        "%2;20;10;1;0;0;0;9edf,20x10,0,0,2;9edf,20x10,0,0,2");
+    _ = testComplete(&viewer, "");
+    const actions = testComplete(&viewer, "%1;20;6;1;0;0;0;f15e,20x6,0,0,1;f15e,20x6,0,0,1\n" ++
+        "%2;20;6;1;0;0;0;f15f,20x6,0,0,2;f15f,20x6,0,0,2");
+
+    // Both panes printed during the resize, so either could be out of order.
+    // The shown pane is recaptured now; the hidden one when it's shown.
+    try testing.expect(testCommandWith(actions, "refresh-client -A '%1:pause'") != null);
+    try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, shown.phase);
+    try testing.expectEqual(Viewer.Pane.Phase.live, hidden.phase);
+    try testing.expect(hidden.stale);
+    try testing.expectEqual(6, hidden.terminal_owner.terminal.rows);
+
+    const switched = viewer.next(.{ .tmux = .{ .session_window_changed = .{
+        .session_id = viewer.session_id,
+        .window_id = 2,
+    } } });
+    try testing.expect(testCommandWith(switched, "refresh-client -A '%2:pause'") != null);
+    try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, hidden.phase);
+}
+
+test "first hydration on tmux 3.2 pauses the pane and replays output that postdates its snapshot" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    _ = viewer.next(.handshake_ok);
+    _ = viewer.next(.{ .tmux = .{ .session_changed = .{ .id = 1, .name = "s" } } });
+    _ = testComplete(&viewer, "3.5a");
+    const listed = testComplete(&viewer, "$1 @0 1 %0 50 41 " ++ test_zoomed_layouts[0] ++ " " ++
+        test_zoomed_layouts[0] ++ " zero");
+    _ = testComplete(&viewer, ""); // pause-after
+
+    // The pause goes out alone: no capture until tmux has paused the pane.
+    try testing.expect(testCommandWith(listed, "refresh-client -A '%0:pause'") != null);
+    try testing.expect(testCommandContaining(listed, "capture-pane") == null);
+    const pane = viewer.panes.get(0).?;
+    try testing.expectEqual(Viewer.Pane.Phase.initial_hydrating, pane.phase);
+
+    // Output before the pause took effect is in the snapshot.
+    testOutput(&viewer, 0, "early");
+    const paused = testComplete(&viewer, "");
+    const group = testCommandWith(paused, "refresh-client -A '%0:continue'").?;
+    try testing.expect(std.mem.startsWith(u8, group.members[0], "list-panes"));
+    try testing.expectEqualStrings("refresh-client -A '%0:continue'", group.members[group.members.len - 1]);
+
+    // tmux says it paused the pane: the hydration asked for that, so the pane
+    // isn't behind.
+    _ = viewer.next(.{ .tmux = .{ .pause = 0 } });
+    try testing.expect(!pane.flow_paused and !pane.stale);
+
+    // Output after the pause postdates the snapshot, even if it arrives first.
+    testOutput(&viewer, 0, "LATE");
+    _ = testComplete(&viewer, "%0;50;41;4;0;1;block;;0;0;0;0;0;1;0;0;0;0;0;0;0;0;0;0;40;;zsh;/tmp");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "SNAP");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+    _ = viewer.next(.{ .tmux = .{ .@"continue" = 0 } });
+
+    try testing.expect(viewer.command_queue.empty());
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    try testing.expect(!pane.flow_paused and !pane.stale);
+    const contents = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("SNAPLATE", contents);
+}
+
+test "an upload split by a first hydration's pause leaves the pane out of the upload" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    _ = viewer.next(.handshake_ok);
+    _ = viewer.next(.{ .tmux = .{ .session_changed = .{ .id = 1, .name = "s" } } });
+    _ = testComplete(&viewer, "3.5a");
+    _ = testComplete(&viewer, "$1 @0 1 %0 50 41 " ++ test_zoomed_layouts[0] ++ " " ++
+        test_zoomed_layouts[0] ++ " zero");
+    _ = testComplete(&viewer, ""); // pause-after
+    const pane = viewer.panes.get(0).?;
+
+    // The upload starts before the pause: covered by the snapshot, which
+    // holds no picture.
+    var first = testKittyChunk("a=T,U=1,i=7,q=2,f=24,s=2,v=1,m=1;AAAA");
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 0, .data = &first } } });
+    _ = testComplete(&viewer, "");
+    _ = viewer.next(.{ .tmux = .{ .pause = 0 } });
+    try testing.expect(!pane.kitty.upload_open and !pane.flow_paused);
+
+    // tmux dropped the middle; the upload's last chunk comes after the
+    // continue, before the pending reply.
+    var last = testKittyChunk("m=0;AAAA");
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 0, .data = &last } } });
+    var answered: std.ArrayList(Viewer.Action) = .empty;
+    defer answered.deinit(testing.allocator);
+    for ([_][]const u8{
+        "%0;50;41;0;0;1;block;;0;0;0;0;0;1;0;0;0;0;0;0;0;0;0;0;40;;zsh;/tmp", "", "", "SNAP", "", "",
+    }) |reply| try answered.appendSlice(testing.allocator, testComplete(&viewer, reply));
+
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    try testing.expect(!pane.kitty.upload_open);
+    try testing.expect(testCommandWith(answered.items, "refresh-client -f pause-after=300") == null);
+    try testing.expect(pane.terminal_owner.terminal.screens.active.kitty_images.images.get(7) == null);
+    try testing.expect(viewer.state != .defunct);
+}
+
+test "first hydration on tmux 3.2 captures the panes it paused once every pause has replied" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    _ = viewer.next(.handshake_ok);
+    _ = viewer.next(.{ .tmux = .{ .session_changed = .{ .id = 1, .name = "s" } } });
+    _ = testComplete(&viewer, "3.5a");
+    const listed = testComplete(&viewer, "$1 @0 1 %0 50 41 " ++ test_split_layouts[0] ++ " " ++
+        test_split_layouts[0] ++ " zero");
+    _ = testComplete(&viewer, ""); // pause-after
+    const pauses = testCommandWith(listed, "refresh-client -A '%0:pause'").?;
+    try testing.expectEqual(2, pauses.members.len);
+
+    // The first pause alone sends nothing.
+    try expectNoCommand(testComplete(&viewer, ""));
+    const group = testCommandContaining(testComplete(&viewer, ""), "capture-pane").?;
+    const last = group.members.len;
+    try testing.expectEqualStrings("refresh-client -A '%0:continue'", group.members[last - 2]);
+    try testing.expectEqualStrings("refresh-client -A '%1:continue'", group.members[last - 1]);
+}
+
+test "a pane that closed before its hydration pause leaves the others to hydrate" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    _ = viewer.next(.handshake_ok);
+    _ = viewer.next(.{ .tmux = .{ .session_changed = .{ .id = 1, .name = "s" } } });
+    _ = testComplete(&viewer, "3.5a");
+    _ = testComplete(&viewer, "$1 @0 1 %0 50 41 " ++ test_split_layouts[0] ++ " " ++
+        test_split_layouts[0] ++ " zero");
+    _ = testComplete(&viewer, ""); // pause-after
+
+    // tmux paused pane 0, refused pane 1's pause: pane 0's captures go out,
+    // and pane 1 waits for tmux to list the session's panes.
+    try expectNoCommand(testComplete(&viewer, ""));
+    _ = viewer.next(.{ .command_complete = .failure });
+    try testing.expect(viewer.panes.get(1).?.awaiting_recheck);
+    try testing.expect(!viewer.panes.get(0).?.hydration_paused);
+    try testing.expect(!viewer.command_queue.empty());
+}
+
+test "paused recapture replays output that postdates the snapshot" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    const pane = try testResizePane(&viewer, 1, 3, "stale");
+
+    const AcceptPause = struct {
+        pub fn submitPaneRefresh(_: @This(), members: []const []const u8) !void {
+            try testing.expectEqual(1, members.len);
+            try testing.expectEqualStrings("refresh-client -A '%1:pause'", members[0]);
+        }
+    };
+    try viewer.refreshPane(1, AcceptPause{});
+    try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, pane.phase);
+
+    // Output before the pause took effect is in the snapshot.
+    testOutput(&viewer, 1, "early");
+    const paused = testComplete(&viewer, "");
+    const group = testCommandWith(paused, "refresh-client -A '%1:continue'").?;
+    try testing.expectEqual(6, group.members.len);
+    try testing.expect(std.mem.startsWith(u8, group.members[0], "display-message -p -t %1 "));
+    try testing.expectEqual(Viewer.Pane.Phase.refreshing, pane.phase);
+
+    // Output after it postdates the snapshot, even if it arrives first.
+    testOutput(&viewer, 1, "LATE");
+    _ = testComplete(&viewer, "%1;20;3;4;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;zsh;/tmp");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "SNAP");
+
+    // The shown terminal keeps its contents until the snapshot is whole.
+    {
+        const kept = try pane.terminal_owner.terminal.plainString(testing.allocator);
+        defer testing.allocator.free(kept);
+        try testing.expectEqualStrings("stale", kept);
+    }
+
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    const contents = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("SNAPLATE", contents);
+}
+
+/// A screen-first recapture of pane 1 (20x5, history m1 to m12 under a-e)
+/// through its first stage: tmux paused it, sent its screens S0 to S4 with
+/// the cursor after S4, and the pane is live again with its own history.
+/// Returns the history-only capture queued after it, still unanswered.
+fn testScreenFirstStage(viewer: *Viewer) !*Viewer.Pane {
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    var printed: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer printed.deinit();
+    for (1..13) |i| try printed.writer.print("m{d}\r\n", .{i});
+    try printed.writer.writeAll("a\r\nb\r\nc\r\nd\r\ne");
+    const pane = try testResizePane(viewer, 1, 5, printed.written());
+
+    const AcceptPause = struct {
+        pub fn submitPaneRefresh(_: @This(), members: []const []const u8) !void {
+            try testing.expectEqual(1, members.len);
+            try testing.expectEqualStrings("refresh-client -A '%1:pause'", members[0]);
+        }
+    };
+    try viewer.refreshPaneWith(1, .{ .screen_first = true }, AcceptPause{});
+    const paused = testComplete(viewer, "");
+    const group = testCommandWith(paused, "refresh-client -A '%1:continue'").?;
+    // State, both screens, pending and continue: no history capture.
+    try testing.expectEqual(5, group.members.len);
+    for (group.members) |member| try testing.expect(std.mem.indexOf(u8, member, " -S ") == null);
+
+    _ = testComplete(viewer, "%1;20;5;2;4;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;14;0;4;;zsh;/tmp");
+    _ = testComplete(viewer, "");
+    _ = testComplete(viewer, "S0\nS1\nS2\nS3\nS4");
+    const pending = testComplete(viewer, "");
+    try testing.expect(testHasPaneChange(pending, 1));
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    // The refill: tmux's history only, without a pause.
+    try testing.expect(testRefillMember(pending) != null);
+    _ = testComplete(viewer, "");
+    return pane;
+}
+
+fn testRefillMember(actions: []const Viewer.Action) ?[]const u8 {
+    for (actions) |action| switch (action) {
+        .command => |group| for (group.members) |m| {
+            if (std.mem.startsWith(u8, m, "capture-pane ") and
+                std.mem.indexOf(u8, m, " -S ") != null and
+                std.mem.indexOf(u8, m, " -E -1 ") != null) return m;
+        },
+        else => {},
+    };
+    return null;
+}
+
+fn testExpectRows(screen: *Screen, tag: enum { history, active }, expected: []const u8) !void {
+    const got = try screen.dumpStringAlloc(testing.allocator, switch (tag) {
+        .history => .{ .history = .{} },
+        .active => .{ .active = .{} },
+    });
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(expected, got);
+}
+
+const test_mirror_history = "m1\nm2\nm3\nm4\nm5\nm6\nm7\nm8\nm9\nm10\nm11\nm12";
+
+test "a screen-first recapture keeps the pane's history and replaces its screen" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testScreenFirstStage(&viewer);
+    const screen = pane.terminal_owner.terminal.screens.active;
+    try testExpectRows(screen, .history, test_mirror_history);
+    try testExpectRows(screen, .active, "S0\nS1\nS2\nS3\nS4");
+    try testing.expect(pane.history_refill_pending);
+}
+
+test "a pane resized by a layout change is recaptured screen first, one fallen behind in full" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    try viewer.windows.append(testing.allocator, try testZoomedWindow(
+        0,
+        test_split_layouts[0],
+        test_zoomed_layouts[0],
+        true,
+    ));
+    const resized = try testLivePane(&viewer, 0, 50, 41, testRows(0, 49, "\r\n"));
+    // tmux's layout gives it 44 rows: the mirror follows and goes stale.
+    resized.layout_rows = 44;
+    try viewer.reconcileGeometry();
+    try testing.expect(resized.stale and resized.resize_stale);
+    try viewer.recaptureStaleShownPanes();
+    try testing.expect(resized.recapture_screen_first);
+
+    var other = try Viewer.init(testing.io, testing.allocator, .{});
+    defer other.deinit();
+    other.state = .command_queue;
+    other.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    try other.windows.append(testing.allocator, try testZoomedWindow(
+        0,
+        test_split_layouts[0],
+        test_zoomed_layouts[0],
+        true,
+    ));
+    const behind = try testLivePane(&other, 0, 50, 41, testRows(0, 49, "\r\n"));
+    behind.layout_rows = 44;
+    try other.reconcileGeometry();
+    // A dropped output line besides: the history can't be trusted.
+    try testing.expect(other.fellBehind(0));
+    try testing.expect(!behind.resize_stale);
+    try other.recaptureStaleShownPanes();
+    try testing.expect(!behind.recapture_screen_first);
+}
+
+test "a history refill with a clean overlap takes tmux's history and leaves the screen" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testScreenFirstStage(&viewer);
+    const t = &pane.terminal_owner.terminal;
+    const cursor = t.screens.active.cursor;
+
+    // tmux kept two rows the mirror never had.
+    const refilled = testComplete(&viewer, "x1\nx2\n" ++ test_mirror_history);
+    try testing.expect(testHasPaneChange(refilled, 1));
+    try testing.expect(!pane.stale);
+    try testing.expect(!pane.history_refill_pending);
+    try testExpectRows(t.screens.active, .history, "x1\nx2\n" ++ test_mirror_history);
+    try testExpectRows(t.screens.active, .active, "S0\nS1\nS2\nS3\nS4");
+    try testing.expectEqual(cursor.x, t.screens.active.cursor.x);
+    try testing.expectEqual(cursor.y, t.screens.active.cursor.y);
+}
+
+test "a history refill drops tmux's rows the pane's output hasn't brought yet" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testScreenFirstStage(&viewer);
+    const t = &pane.terminal_owner.terminal;
+
+    // Between the stages: two lines push S0 and S1 into the history.
+    testOutput(&viewer, 1, "\r\nT1\r\nT2");
+    // tmux captured after a third line the client hasn't had yet.
+    _ = testComplete(&viewer, "x1\nx2\n" ++ test_mirror_history ++ "\nS0\nS1\nS2");
+    try testing.expect(!pane.stale);
+    try testExpectRows(t.screens.active, .history, "x1\nx2\n" ++ test_mirror_history ++ "\nS0\nS1");
+    testOutput(&viewer, 1, "\r\nT3");
+    try testExpectRows(t.screens.active, .history, "x1\nx2\n" ++ test_mirror_history ++ "\nS0\nS1\nS2");
+    try testExpectRows(t.screens.active, .active, "S3\nS4\nT1\nT2\nT3");
+}
+
+test "a history refill without one clean overlap marks the pane stale and keeps its history" {
+    for ([_][]const u8{
+        // The pane's newest rows aren't in tmux's history.
+        "q1\nq2\nq3",
+        // They're there twice: which seam is right can't be told.
+        test_mirror_history ++ "\n" ++ test_mirror_history,
+    }) |reply| {
+        var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+        defer viewer.deinit();
+        const pane = try testScreenFirstStage(&viewer);
+        _ = testComplete(&viewer, reply);
+        try testing.expect(pane.stale);
+        try testing.expect(!pane.resize_stale);
+        try testExpectRows(pane.terminal_owner.terminal.screens.active, .history, test_mirror_history);
+    }
+}
+
+test "a history refill is skipped while the pane is on the alternate screen" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testScreenFirstStage(&viewer);
+    const t = &pane.terminal_owner.terminal;
+    testOutput(&viewer, 1, "\x1b[?1049h");
+    try testing.expectEqual(ScreenSet.Key.alternate, t.screens.active_key);
+    _ = testComplete(&viewer, "x1\nx2\n" ++ test_mirror_history);
+    try testing.expect(!pane.stale);
+    try testing.expectEqual(ScreenSet.Key.alternate, t.screens.active_key);
+    try testExpectRows(t.screens.get(.primary).?, .history, test_mirror_history);
+}
+
+test "a recapture whose pane state never came replaces the old history rather than adding to it" {
+    // tmux answers the state query of every recapture; a server that
+    // doesn't (an error reply, or none) must not leave the pane's old
+    // lines under the replayed ones, which would show the history twice.
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    const pane = try testResizePane(&viewer, 1, 3, "old1\r\nold2\r\nold3\r\nold4\r\nold5");
+    pane.has_history = true;
+
+    try viewer.refreshPane(1, TestAcceptPause{});
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, ""); // no pane state
+    _ = testComplete(&viewer, "new1\nnew2\n");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "new3\nnew4\nnew5");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    const screen = pane.terminal_owner.terminal.screens.active;
+    const history = try screen.dumpStringAlloc(testing.allocator, .{ .history = .{} });
+    defer testing.allocator.free(history);
+    try testing.expectEqualStrings("new1\nnew2", history);
+    const shown = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(shown);
+    try testing.expectEqualStrings("new3\nnew4\nnew5", shown);
+}
+
+test "a recapture keeps the modes tmux doesn't report as the pane's output set them" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    const pane = try testResizePane(&viewer, 1, 3, "\x1b[?2004h\x1b[?1004hprompt");
+    const modes = &pane.terminal_owner.terminal.modes;
+    try testing.expect(modes.get(.bracketed_paste));
+    try testing.expect(modes.get(.focus_event));
+
+    try viewer.refreshPane(1, TestAcceptPause{});
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "%1;20;3;6;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;zsh;/tmp");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "prompt");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    try testing.expect(modes.get(.bracketed_paste));
+    try testing.expect(modes.get(.focus_event));
+}
+
+test "a recapture with the cursor low leaves tmux's history and screen and nothing between" {
+    // A pane recaptured with its cursor on the bottom row: the rows above
+    // the cursor must not be pushed into the history ahead of tmux's. tmux
+    // 3.1 has no pause, so the recapture's replies come straight back.
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.1");
+    var printed: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer printed.deinit();
+    for (0..30) |i| try printed.writer.print("old {d}\r\n", .{i});
+    const pane = try testResizePane(&viewer, 1, 10, printed.written());
+
+    // Twice: the first recapture leaves the cursor where the pane's state
+    // says, on the bottom row, for the second to start from.
+    for ([_][]const u8{ "h1\nh2\nh3", "h1\nh2\nh3\nh4" }) |captured_history| {
+        try viewer.refreshPane(1, TestAcceptRecapture{});
+        _ = testComplete(&viewer, "%1;20;10;0;9;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;4;0;9;;zsh;/tmp");
+        _ = testComplete(&viewer, captured_history);
+        _ = testComplete(&viewer, "");
+        _ = testComplete(&viewer, "");
+        _ = testComplete(&viewer, "");
+        try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    }
+
+    const screen = pane.terminal_owner.terminal.screens.active;
+    // tmux's four history rows and its ten-row screen, no blank rows between.
+    try testing.expectEqual(4 + 10, screen.pages.total_rows);
+    const history = try screen.dumpStringAlloc(testing.allocator, .{ .history = .{} });
+    defer testing.allocator.free(history);
+    try testing.expectEqualStrings("h1\nh2\nh3\nh4", history);
+}
+
+const TestAcceptRecapture = struct {
+    pub fn submitPaneRefresh(_: @This(), members: []const []const u8) !void {
+        try testing.expect(std.mem.startsWith(u8, members[0], "display-message -p -t %1 "));
+    }
+};
+
+const TestAcceptPause = struct {
+    pub fn submitPaneRefresh(_: @This(), members: []const []const u8) !void {
+        try testing.expectEqual(1, members.len);
+        try testing.expectEqualStrings("refresh-client -A '%1:pause'", members[0]);
+    }
+};
+
+const test_alternate_state =
+    "%1;20;3;0;0;1;block;;0;1;0;0;0;1;0;0;0;0;0;0;0;0;0;0;2;;vim;/tmp";
+
+/// Recapture pane 1 (3 rows) while its program is on the alternate screen,
+/// up to the snapshot, and return the pane.
+fn testAlternateRecapture(viewer: *Viewer) !*Viewer.Pane {
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    try viewer.windows.append(testing.allocator, try testResizeWindow(1, "9ede,20x10,0,0,1", true));
+    const pane = try testResizePane(viewer, 1, 3, "stale");
+    try viewer.refreshPane(1, TestAcceptPause{});
+    _ = testComplete(viewer, "");
+    return pane;
+}
+
+fn testFinishAlternateRecapture(viewer: *Viewer, saved: []const u8) []const Viewer.Action {
+    _ = testComplete(viewer, test_alternate_state);
+    _ = testComplete(viewer, "");
+    _ = testComplete(viewer, saved);
+    _ = testComplete(viewer, "ALT");
+    return testComplete(viewer, "");
+}
+
+test "the normal screen tmux kept at another height is recaptured when the program leaves" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testAlternateRecapture(&viewer);
+    _ = testFinishAlternateRecapture(&viewer, "N0\nN1");
+    _ = testComplete(&viewer, "");
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    try testing.expect(pane.primary_stale);
+    try testing.expect(!pane.stale);
+
+    var leave = "\x1b[?1049l".*;
+    const left = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &leave } } });
+    try testing.expect(testCommandWith(left, "refresh-client -A '%1:pause'") != null);
+    try testing.expect(!pane.primary_stale);
+}
+
+test "the normal screen tmux kept at the pane's size needs no recapture" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testAlternateRecapture(&viewer);
+    _ = testFinishAlternateRecapture(&viewer, "N0\nN1\nN2");
+    _ = testComplete(&viewer, "");
+    try testing.expect(!pane.primary_stale);
+
+    var leave = "\x1b[?1049l".*;
+    const left = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &leave } } });
+    for (left) |action| try testing.expect(action != .command);
+    try testing.expect(!pane.stale);
+    const contents = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("N0\nN1\nN2", contents);
+}
+
+test "leaving the alternate screen in the replayed output recaptures at once" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testAlternateRecapture(&viewer);
+    testOutput(&viewer, 1, "\x1b[?1049l");
+    const pending = testFinishAlternateRecapture(&viewer, "N0\nN1");
+    try testing.expect(testCommandWith(pending, "refresh-client -A '%1:pause'") != null);
+    try testing.expect(!pane.primary_stale);
+    try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, pane.phase);
+}
+
+test "pane state restores a cursor waiting to wrap" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try testResizePane(&viewer, 1, 3, "");
+
+    const Accept = struct {
+        pub fn submitPaneRefresh(_: @This(), _: []const []const u8) !void {}
+    };
+    try viewer.refreshPane(1, Accept{});
+    _ = testComplete(&viewer, "%1;20;3;20;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;zsh;/tmp");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "XXXXXXXXXXXXXXXXXXXX\r\nZ");
+    _ = testComplete(&viewer, "");
+
+    testOutput(&viewer, 1, "Y");
+    const contents = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("XXXXXXXXXXXXXXXXXXXX\nY", contents);
+}
+
+/// Attach and hydrate every pane from tmux's list-windows and list-panes
+/// replies; every capture reply is empty.
+fn testAttach(
+    viewer: *Viewer,
+    version: []const u8,
+    list_windows: []const u8,
+    pane_state: []const u8,
+) !void {
+    _ = viewer.next(.handshake_ok);
+    _ = viewer.next(.{ .tmux = .{ .session_changed = .{ .id = 1, .name = "s" } } });
+    _ = testComplete(viewer, version);
+    _ = testComplete(viewer, list_windows);
+    const paused = viewer.isAtLeastTmux32();
+    if (paused) _ = testComplete(viewer, ""); // pause-after
+    // tmux 3.2 or later: each new pane's pause, before its captures.
+    if (paused) for (0..viewer.panes.count()) |_| {
+        _ = testComplete(viewer, "");
+    };
+    _ = testComplete(viewer, pane_state);
+    for (0..viewer.panes.count() * 4) |_| _ = testComplete(viewer, "");
+    // ... and each pane's continue after them.
+    if (paused) for (0..viewer.panes.count()) |_| {
+        _ = testComplete(viewer, "");
+    };
+    try testing.expect(viewer.command_queue.empty());
+    for (viewer.panes.values()) |pane| try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+}
+
+/// A pane's list-panes line with its cursor at the top left and no history.
+inline fn testStateLine(comptime pane_id: usize, comptime cols: usize, comptime rows: usize) []const u8 {
+    return comptime std.fmt.comptimePrint(
+        "%{d};{d};{d};0;0;1;block;;0;0;0;0;0;1;0;0;0;0;0;0;0;0;0;0;{d};;zsh;/tmp",
+        .{ pane_id, cols, rows, rows - 1 },
+    );
+}
+
+/// 50x41 windows split left/right: panes 2i (25 columns) and 2i+1.
+const test_split_layouts = [_][]const u8{
+    "c74c,50x41,0,0{25x41,0,0,0,24x41,26,0,1}",
+    "c755,50x41,0,0{25x41,0,0,2,24x41,26,0,3}",
+    "c75e,50x41,0,0{25x41,0,0,4,24x41,26,0,5}",
+};
+const test_zoomed_layouts = [_][]const u8{
+    "a99d,50x41,0,0,0",
+    "a99f,50x41,0,0,2",
+    "a9a1,50x41,0,0,4",
+};
+
+fn testLayoutChange(viewer: *Viewer, window_id: usize, visible: []const u8) []const Viewer.Action {
+    return viewer.next(.{ .tmux = .{ .layout_change = .{
+        .window_id = window_id,
+        .layout = test_split_layouts[window_id],
+        .visible_layout = visible,
+        .raw_flags = "*Z",
+    } } });
+}
+
+fn testSelectWindow(viewer: *Viewer, window_id: usize) []const Viewer.Action {
+    return viewer.next(.{ .tmux = .{ .session_window_changed = .{
+        .session_id = viewer.session_id,
+        .window_id = window_id,
+    } } });
+}
+
+fn expectNoCommand(actions: []const Viewer.Action) !void {
+    for (actions) |action| try testing.expect(action != .command);
+}
+
+/// Panes 0.. are live, not stale, and at these sizes.
+fn expectPanesInPlace(viewer: *const Viewer, sizes: []const [2]size.CellCountInt) !void {
+    for (sizes, 0..) |expected, id| {
+        const pane = viewer.panes.get(id).?;
+        try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+        try testing.expect(!pane.stale);
+        try testing.expectEqual(expected[0], pane.terminal_owner.terminal.cols);
+        try testing.expectEqual(expected[1], pane.terminal_owner.terminal.rows);
+    }
+}
+
+test "zooming every split window in one batch leaves each window's panes to its own notification" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+
+    // tmux's order for the app's attach: list-windows ran before the zooms,
+    // the pane states after them, and the windows' notifications follow
+    // every reply.
+    try testAttach(
+        &viewer,
+        "3.5a",
+        "$1 @0 1 %0 50 41 " ++ test_split_layouts[0] ++ " " ++ test_split_layouts[0] ++ " zero\n" ++
+            "$1 @1 0 %2 50 41 " ++ test_split_layouts[1] ++ " " ++ test_split_layouts[1] ++ " one",
+        testStateLine(0, 50, 41) ++ "\n" ++ testStateLine(1, 24, 41) ++ "\n" ++
+            testStateLine(2, 50, 41) ++ "\n" ++ testStateLine(3, 24, 41),
+    );
+    const zoomed = [_][2]size.CellCountInt{ .{ 50, 41 }, .{ 24, 41 }, .{ 50, 41 }, .{ 24, 41 } };
+    try expectPanesInPlace(&viewer, &zoomed);
+
+    try expectNoCommand(testLayoutChange(&viewer, 0, test_zoomed_layouts[0]));
+    try expectPanesInPlace(&viewer, &zoomed);
+    try expectNoCommand(testLayoutChange(&viewer, 1, test_zoomed_layouts[1]));
+    try expectPanesInPlace(&viewer, &zoomed);
+
+    try expectNoCommand(testSelectWindow(&viewer, 1));
+    try expectNoCommand(testSelectWindow(&viewer, 0));
+    try expectPanesInPlace(&viewer, &zoomed);
+}
+
+test "zooming three split windows in one batch leaves the current window's panes in place" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+
+    try testAttach(
+        &viewer,
+        "3.1",
+        "$1 @0 0 %0 50 41 " ++ test_split_layouts[0] ++ " " ++ test_split_layouts[0] ++ " zero\n" ++
+            "$1 @1 1 %2 50 41 " ++ test_split_layouts[1] ++ " " ++ test_split_layouts[1] ++ " one\n" ++
+            "$1 @2 0 %4 50 41 " ++ test_split_layouts[2] ++ " " ++ test_split_layouts[2] ++ " two",
+        testStateLine(0, 50, 41) ++ "\n" ++ testStateLine(1, 24, 41) ++ "\n" ++
+            testStateLine(2, 50, 41) ++ "\n" ++ testStateLine(3, 24, 41) ++ "\n" ++
+            testStateLine(4, 50, 41) ++ "\n" ++ testStateLine(5, 24, 41),
+    );
+    const zoomed = [_][2]size.CellCountInt{
+        .{ 50, 41 }, .{ 24, 41 }, .{ 50, 41 }, .{ 24, 41 }, .{ 50, 41 }, .{ 24, 41 },
+    };
+    try expectPanesInPlace(&viewer, &zoomed);
+
+    // The current window's notification comes between the others.
+    for ([_]usize{ 0, 1, 2 }) |window_id| {
+        try expectNoCommand(testLayoutChange(&viewer, window_id, test_zoomed_layouts[window_id]));
+        try expectPanesInPlace(&viewer, &zoomed);
+    }
+    for ([_]usize{ 0, 2, 1 }) |window_id| try expectNoCommand(testSelectWindow(&viewer, window_id));
+    try expectPanesInPlace(&viewer, &zoomed);
+}
+
+test "a layout change of one window alone still resizes its panes" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+
+    try testAttach(
+        &viewer,
+        "3.5a",
+        "$1 @0 1 %0 50 41 " ++ test_split_layouts[0] ++ " " ++ test_zoomed_layouts[0] ++ " zero\n" ++
+            "$1 @1 0 %2 50 41 " ++ test_split_layouts[1] ++ " " ++ test_zoomed_layouts[1] ++ " one",
+        testStateLine(0, 50, 41) ++ "\n" ++ testStateLine(1, 24, 41) ++ "\n" ++
+            testStateLine(2, 50, 41) ++ "\n" ++ testStateLine(3, 24, 41),
+    );
+
+    // Another client unzooms the hidden window.
+    try expectNoCommand(testLayoutChange(&viewer, 1, test_split_layouts[1]));
+    const unzoomed = viewer.panes.get(2).?;
+    try testing.expect(unzoomed.stale);
+    try testing.expectEqual(25, unzoomed.terminal_owner.terminal.cols);
+    try testing.expectEqual(41, unzoomed.terminal_owner.terminal.rows);
+    try expectPanesInPlace(&viewer, &.{ .{ 50, 41 }, .{ 24, 41 } });
+    try testing.expect(!viewer.panes.get(3).?.stale);
+
+    const selected = testSelectWindow(&viewer, 1);
+    try testing.expect(testCommandWith(selected, "refresh-client -A '%2:pause'") != null);
+    try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, unzoomed.phase);
+}
+
+/// Rows R`first` to R`last`, each followed by `sep`.
+inline fn testRows(comptime first: usize, comptime last: usize, comptime sep: []const u8) []const u8 {
+    return comptime rows: {
+        @setEvalBranchQuota(100_000);
+        var bytes: []const u8 = "";
+        for (first..last + 1) |i| bytes = bytes ++ std.fmt.comptimePrint("R{d:0>2}", .{i}) ++ sep;
+        break :rows bytes;
+    };
+}
+
+fn testZoomedWindow(id: usize, layout_str: []const u8, visible_str: []const u8, active: bool) !Viewer.Window {
+    var arena = ArenaAllocator.init(testing.allocator);
+    errdefer arena.deinit();
+    const layout = try Layout.parseWithChecksum(arena.allocator(), layout_str);
+    const visible = try Layout.parseWithChecksum(arena.allocator(), visible_str);
+    return .{
+        .id = id,
+        .name = "",
+        .width = layout.width,
+        .height = layout.height,
+        .is_zoomed = true,
+        .is_active = active,
+        .active_pane_id = visible.content.pane,
+        .layout_arena = arena.state,
+        .layout = layout,
+        .visible_layout = visible,
+    };
+}
+
+fn testLivePane(
+    viewer: *Viewer,
+    id: usize,
+    cols: size.CellCountInt,
+    rows: size.CellCountInt,
+    bytes: []const u8,
+) !*Viewer.Pane {
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{
+        .cols = cols,
+        .rows = rows,
+        .max_scrollback_bytes = 1_000_000,
+    });
+    pane.phase = .live;
+    pane.layout_cols = cols;
+    pane.layout_rows = rows;
+    viewer.panes.put(testing.allocator, id, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+    pane.stream.nextSlice(bytes);
+    return pane;
+}
+
+/// The current window, 50x41 split left/right with pane 0 zoomed: R00-R49
+/// in pane 0 leave R00-R09 in history and the cursor on the last row.
+fn testZoomedSplit(viewer: *Viewer, version: []const u8, rows: size.CellCountInt) !*Viewer.Pane {
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, version);
+    try viewer.windows.append(testing.allocator, try testZoomedWindow(
+        0,
+        test_split_layouts[0],
+        test_zoomed_layouts[0],
+        true,
+    ));
+    _ = try testLivePane(viewer, 1, 24, rows, "");
+    return testLivePane(viewer, 0, 50, rows, testRows(0, 49, "\r\n"));
+}
+
+/// Accepts a client resize that captures these panes' screens.
+const TestAcceptCaptures = struct {
+    panes: []const usize,
+
+    pub fn submitClientResize(self: @This(), members: []const []const u8) !void {
+        try testing.expectEqual(3 + self.panes.len, members.len);
+        try testing.expect(std.mem.startsWith(u8, members[0], "list-panes -s -F '#{pane_id};"));
+        try testing.expect(std.mem.startsWith(u8, members[1], "refresh-client -C "));
+        try testing.expectEqualStrings(members[0], members[2]);
+        for (self.panes, members[3..]) |id, member| {
+            var buffer: [64]u8 = undefined;
+            const expected = try std.fmt.bufPrint(&buffer, "capture-pane -p -e -N -q -t %{d}", .{id});
+            try testing.expectEqualStrings(expected, member);
+        }
+    }
+};
+
+const test_show_before = "%0;50;41;0;40;10;0;" ++ test_split_layouts[0] ++ ";" ++ test_zoomed_layouts[0] ++
+    "\n%1;24;41;0;0;0;0;;";
+const test_show_after = "%0;50;25;1;24;26;0;fa58,50x25,0,0{25x25,0,0,0,24x25,26,0,1};b59d,50x25,0,0,0" ++
+    "\n%1;24;25;0;0;0;0;;";
+const test_hide_before = "%0;50;25;1;24;26;0;fa58,50x25,0,0{25x25,0,0,0,24x25,26,0,1};b59d,50x25,0,0,0" ++
+    "\n%1;24;25;0;0;0;0;;";
+const test_hide_after = "%0;50;41;1;40;10;0;" ++ test_split_layouts[0] ++ ";" ++ test_zoomed_layouts[0] ++
+    "\n%1;24;41;0;0;0;0;;";
+
+/// Reply to a resize group: the samples, then the screen captures. Returns
+/// the last reply's actions.
+fn testCompleteResize(
+    viewer: *Viewer,
+    before: []const u8,
+    after: []const u8,
+    screens: []const Viewer.CommandCompletion,
+) []const Viewer.Action {
+    _ = testComplete(viewer, before);
+    _ = testComplete(viewer, "");
+    var actions = testComplete(viewer, after);
+    for (screens) |screen| actions = viewer.next(.{ .command_complete = screen });
+    return actions;
+}
+
+/// No member of the actions' commands recaptures a pane.
+fn expectNoRecapture(actions: []const Viewer.Action) !void {
+    for (actions) |action| switch (action) {
+        .command => |group| for (group.members) |member| {
+            try testing.expect(std.mem.indexOf(u8, member, " -S ") == null);
+            try testing.expect(std.mem.indexOf(u8, member, ":pause'") == null);
+            try testing.expect(!std.mem.startsWith(u8, member, "display-message -p -t %"));
+        },
+        else => {},
+    };
+}
+
+/// Pane 0 is recaptured: paused first from tmux 3.2, captured at once on
+/// tmux 3.1.
+fn expectRecapture(viewer: *const Viewer, actions: []const Viewer.Action) !void {
+    const pane = viewer.panes.get(0).?;
+    if (std.mem.eql(u8, viewer.tmux_version, "3.1")) {
+        try testing.expectEqual(Viewer.Pane.Phase.refreshing, pane.phase);
+        for (actions) |action| switch (action) {
+            .command => |group| if (std.mem.startsWith(u8, group.members[0], "display-message -p -t %0 ")) return,
+            else => {},
+        };
+        return error.TestExpectedRecapture;
+    }
+    try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, pane.phase);
+    try testing.expect(testCommandWith(actions, "refresh-client -A '%0:pause'") != null);
+}
+
+fn expectScreen(pane: *Viewer.Pane, history: []const u8, active: []const u8) !void {
+    const screen = pane.terminal_owner.terminal.screens.active;
+    if (history.len == 0) {
+        try testing.expectEqual(0, resize.localHistory(&pane.terminal_owner.terminal));
+    } else {
+        const history_dump = try screen.dumpStringAlloc(testing.allocator, .{ .history = .{} });
+        defer testing.allocator.free(history_dump);
+        try testing.expectEqualStrings(history, history_dump);
+    }
+    const active_dump = try screen.dumpStringAlloc(testing.allocator, .{ .active = .{} });
+    defer testing.allocator.free(active_dump);
+    try testing.expectEqualStrings(active, active_dump);
+}
+
+test "a zoomed left/right pane follows the keyboard with tmux's screen and its own history" {
+    for ([_][]const u8{ "3.1", "3.5a" }) |version| {
+        var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+        defer viewer.deinit();
+        const pane = try testZoomedSplit(&viewer, version, 41);
+        const t = &pane.terminal_owner.terminal;
+
+        // The keyboard shows, and hides again before tmux replies: the
+        // hide is sent from the reply, also with the capture.
+        try viewer.setClientSize(.{ .columns = 50, .rows = 25 }, TestAcceptCaptures{ .panes = &.{0} });
+        try viewer.setClientSize(.{ .columns = 50, .rows = 41 }, TestAcceptCaptures{ .panes = &.{0} });
+        const shown = testCompleteResize(&viewer, test_show_before, test_show_after, &.{.{
+            .success = testRows(26, 49, "\n") ++ "$",
+        }});
+        try expectNoRecapture(shown);
+        try testing.expect(for (shown) |action| {
+            if (action == .pane_changed and action.pane_changed.pane_id == 0) break true;
+        } else false);
+        const hide = testCommandWith(shown, "refresh-client -C 50x41").?;
+        try testing.expectEqual(4, hide.members.len);
+        try testing.expectEqualStrings("capture-pane -p -e -N -q -t %0", hide.members[3]);
+
+        try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+        try testing.expect(!pane.stale);
+        try testing.expectEqual(25, t.rows);
+        try testing.expectEqual(26, resize.localHistory(t));
+        try expectScreen(pane, testRows(0, 24, "\n") ++ "R25", testRows(26, 49, "\n") ++ "$");
+        try testing.expect(resize.cursorMatches(t, 1, 24));
+
+        const hidden = testCompleteResize(&viewer, test_hide_before, test_hide_after, &.{.{
+            .success = testRows(10, 49, "\n") ++ "$",
+        }});
+        try expectNoRecapture(hidden);
+        try testing.expect(!pane.stale);
+        try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+        try testing.expectEqual(41, t.rows);
+        try testing.expectEqual(10, resize.localHistory(t));
+        try expectScreen(pane, testRows(0, 8, "\n") ++ "R09", testRows(10, 49, "\n") ++ "$");
+        try testing.expect(resize.cursorMatches(t, 1, 40));
+        try testing.expect(viewer.resize_inflight == null);
+        try testing.expect(viewer.command_queue.empty());
+    }
+}
+
+test "a zoomed pane's resize keeps a cursor waiting to wrap" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testZoomedSplit(&viewer, "3.5a", 41);
+    try viewer.setClientSize(.{ .columns = 50, .rows = 25 }, TestAcceptCaptures{ .panes = &.{0} });
+    _ = testCompleteResize(
+        &viewer,
+        test_show_before,
+        "%0;50;25;50;24;26;0;fa58,50x25,0,0{25x25,0,0,0,24x25,26,0,1};b59d,50x25,0,0,0\n%1;24;25;0;0;0;0;;",
+        &.{.{ .success = testRows(26, 49, "\n") ++ "$" ** 50 }},
+    );
+    try testing.expect(!pane.stale);
+    try testing.expect(resize.cursorMatches(&pane.terminal_owner.terminal, 50, 24));
+    testOutput(&viewer, 0, "X");
+    try expectScreen(pane, testRows(0, 25, "\n") ++ "R26", testRows(27, 49, "\n") ++ "$" ** 50 ++ "\nX");
+}
+
+const TestDetourFallback = enum {
+    reordered,
+    cursor,
+    capture_failed,
+    capture_too_large,
+    unzoomed,
+    rotated,
+    region_scroll,
+};
+
+/// Each takes the canonical path: the pane is stale and recaptured, and
+/// the capture is ignored.
+fn testDetourFallback(version: []const u8, fallback: TestDetourFallback) !void {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+
+    const hiding = fallback == .region_scroll;
+    const pane = try testZoomedSplit(&viewer, version, if (hiding) 25 else 41);
+    if (hiding) {
+        // A region below the top row scrolls a row into tmux's history but
+        // not the mirror's.
+        pane.stream.nextSlice("\x1b[5;10r\x1b[10;1H\n\x1b[r\x1b[25;2H");
+    }
+
+    try viewer.setClientSize(switch (fallback) {
+        .rotated => .{ .columns = 41, .rows = 50 },
+        .region_scroll => .{ .columns = 50, .rows = 41 },
+        else => .{ .columns = 50, .rows = 25 },
+    }, TestAcceptCaptures{ .panes = &.{0} });
+    if (fallback == .reordered) {
+        testOutput(&viewer, 0, "\x1b[0m");
+        testOutput(&viewer, 1, "\x1b[0m");
+    }
+    const before = switch (fallback) {
+        .cursor => "%0;50;41;0;39;10;0;" ++ test_split_layouts[0] ++ ";" ++ test_zoomed_layouts[0] ++
+            "\n%1;24;41;0;0;0;0;;",
+        .region_scroll => test_hide_before,
+        else => test_show_before,
+    };
+    const after = switch (fallback) {
+        .unzoomed => "%0;25;25;0;24;26;0;fa58,50x25,0,0{25x25,0,0,0,24x25,26,0,1};\n%1;24;25;0;0;0;0;;",
+        .rotated => "%0;41;50;0;40;10;0;cc4a,41x50,0,0{20x50,0,0,0,20x50,21,0,1};a7dd,41x50,0,0,0" ++
+            "\n%1;20;50;0;0;0;0;;",
+        .region_scroll => test_hide_after,
+        else => test_show_after,
+    };
+    const screen: Viewer.CommandCompletion = switch (fallback) {
+        .capture_failed => .failure,
+        .capture_too_large => .{ .too_large = .{ .head = "\x1b[31mCAPTURED", .bytes = 2 * 1024 * 1024 } },
+        else => .{ .success = "CAPTURED" },
+    };
+    const actions = testCompleteResize(&viewer, before, after, &.{screen});
+
+    try expectRecapture(&viewer, actions);
+    const contents = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(contents);
+    try testing.expect(std.mem.indexOf(u8, contents, "CAPTURED") == null);
+}
+
+test "a zoomed pane's resize falls back to a recapture whenever the capture can't be trusted" {
+    for (std.enums.values(TestDetourFallback)) |fallback| {
+        testDetourFallback("3.5a", fallback) catch |err| {
+            log.warn("fallback={s}", .{@tagName(fallback)});
+            return err;
+        };
+    }
+    try testDetourFallback("3.1", .capture_failed);
+    try testDetourFallback("3.1", .cursor);
+}
+
+test "a zoomed top/bottom split and a single pane resize by rows without a capture" {
+    {
+        var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+        defer viewer.deinit();
+        viewer.state = .command_queue;
+        viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+        try viewer.windows.append(testing.allocator, try testZoomedWindow(
+            0,
+            "b5dc,50x41,0,0[50x20,0,0,0,50x20,0,21,1]",
+            test_zoomed_layouts[0],
+            true,
+        ));
+        _ = try testLivePane(&viewer, 1, 50, 20, "");
+        const pane = try testLivePane(&viewer, 0, 50, 41, testRows(0, 49, "\r\n"));
+
+        try viewer.setClientSize(.{ .columns = 50, .rows = 25 }, TestAcceptResize{});
+        _ = testComplete(&viewer, "%0;50;41;0;40;10;0;b5dc,50x41,0,0[50x20,0,0,0,50x20,0,21,1];a99d,50x41,0,0,0\n" ++
+            "%1;50;20;0;0;0;0;;");
+        _ = testComplete(&viewer, "");
+        const actions = testComplete(&viewer, "%0;50;25;0;24;26;0;ff68,50x25,0,0[50x12,0,0,0,50x12,0,13,1];" ++
+            "b59d,50x25,0,0,0\n%1;50;12;0;0;0;0;;");
+        try expectNoRecapture(actions);
+        try testing.expect(!pane.stale);
+        try expectScreen(pane, testRows(0, 24, "\n") ++ "R25", testRows(26, 48, "\n") ++ "R49");
+    }
+    {
+        var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+        defer viewer.deinit();
+        viewer.state = .command_queue;
+        viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+        try viewer.windows.append(testing.allocator, try testResizeWindow(0, test_zoomed_layouts[0], true));
+        const pane = try testLivePane(&viewer, 0, 50, 41, testRows(0, 49, "\r\n"));
+
+        try viewer.setClientSize(.{ .columns = 50, .rows = 25 }, TestAcceptResize{});
+        _ = testComplete(&viewer, "%0;50;41;0;40;10;0;a99d,50x41,0,0,0;");
+        _ = testComplete(&viewer, "");
+        const actions = testComplete(&viewer, "%0;50;25;0;24;26;0;b59d,50x25,0,0,0;");
+        try expectNoRecapture(actions);
+        try testing.expect(!pane.stale);
+        try expectScreen(pane, testRows(0, 24, "\n") ++ "R25", testRows(26, 48, "\n") ++ "R49");
+    }
+}
+
+test "a zoomed pane's resize on the alternate screen draws tmux's screen and leaves the normal one stale" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testZoomedSplit(&viewer, "3.5a", 41);
+    pane.stream.nextSlice("\x1b[?1049h\x1b[HALT");
+
+    try viewer.setClientSize(.{ .columns = 50, .rows = 25 }, TestAcceptCaptures{ .panes = &.{0} });
+    const actions = testCompleteResize(
+        &viewer,
+        "%0;50;41;3;0;10;1;" ++ test_split_layouts[0] ++ ";" ++ test_zoomed_layouts[0] ++ "\n%1;24;41;0;0;0;0;;",
+        "%0;50;25;3;0;10;1;fa58,50x25,0,0{25x25,0,0,0,24x25,26,0,1};b59d,50x25,0,0,0\n%1;24;25;0;0;0;0;;",
+        &.{.{ .success = "ALT\n\nredrawn" }},
+    );
+    try expectNoRecapture(actions);
+    try testing.expect(!pane.stale);
+    try testing.expect(pane.primary_stale);
+    try testing.expectEqual(25, pane.terminal_owner.terminal.rows);
+    try expectScreen(pane, "", "ALT\n\nredrawn");
+    try testing.expect(resize.cursorMatches(&pane.terminal_owner.terminal, 3, 0));
+
+    var leave = "\x1b[?1049l".*;
+    const left = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 0, .data = &leave } } });
+    try testing.expect(testCommandWith(left, "refresh-client -A '%0:pause'") != null);
+}
+
+/// `count` windows 50x41, each split left/right with pane 2i zoomed and
+/// holding R00-R49 (history R00-R09, the cursor on the last row).
+fn testZoomedSplits(viewer: *Viewer, count: usize, current: usize) !void {
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    for (0..count) |i| {
+        try viewer.windows.append(testing.allocator, try testZoomedWindow(
+            i,
+            test_split_layouts[i],
+            test_zoomed_layouts[i],
+            i == current,
+        ));
+        _ = try testLivePane(viewer, 2 * i + 1, 24, 41, "");
+        _ = try testLivePane(viewer, 2 * i, 50, 41, testRows(0, 49, "\r\n"));
+    }
+}
+
+const test_split_after_layouts = [_][]const u8{
+    "fa58,50x25,0,0{25x25,0,0,0,24x25,26,0,1};b59d,50x25,0,0,0",
+    "fa61,50x25,0,0{25x25,0,0,2,24x25,26,0,3};b59f,50x25,0,0,2",
+    "fa6a,50x25,0,0{25x25,0,0,4,24x25,26,0,5};b5a1,50x25,0,0,4",
+};
+
+/// The samples around the keyboard showing (rows 41 to 25) in
+/// `testZoomedSplits`' windows.
+inline fn testSplitSamples(comptime count: usize, comptime after: bool) []const u8 {
+    return comptime samples: {
+        var text: []const u8 = "";
+        for (0..count) |i| {
+            if (i > 0) text = text ++ "\n";
+            text = text ++ if (after) std.fmt.comptimePrint(
+                "%{d};50;25;1;24;26;0;{s}\n%{d};24;25;0;0;0;0;;",
+                .{ 2 * i, test_split_after_layouts[i], 2 * i + 1 },
+            ) else std.fmt.comptimePrint(
+                "%{d};50;41;0;40;10;0;{s};{s}\n%{d};24;41;0;0;0;0;;",
+                .{ 2 * i, test_split_layouts[i], test_zoomed_layouts[i], 2 * i + 1 },
+            );
+        }
+        break :samples text;
+    };
+}
+
+const test_show_screen: Viewer.CommandCompletion = .{ .success = testRows(26, 49, "\n") ++ "$" };
+
+fn expectShownKeyboard(pane: *Viewer.Pane) !void {
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    try testing.expect(!pane.stale);
+    try expectScreen(pane, testRows(0, 24, "\n") ++ "R25", testRows(26, 49, "\n") ++ "$");
+    try testing.expect(resize.cursorMatches(&pane.terminal_owner.terminal, 1, 24));
+}
+
+test "a zoomed window recaptures only its shown pane and leaves the hidden one stale until it shows" {
+    // A switch between zoomed panes resizes both, and both go stale. Only
+    // the shown one is recaptured; the hidden one is when it's shown again.
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    try viewer.windows.append(testing.allocator, try testZoomedWindow(
+        0,
+        test_split_layouts[0],
+        test_zoomed_layouts[0],
+        true,
+    ));
+    const shown = try testLivePane(&viewer, 0, 50, 41, "");
+    const hidden = try testLivePane(&viewer, 1, 24, 41, "");
+    shown.stale = true;
+    hidden.stale = true;
+
+    try viewer.recaptureStaleShownPanes();
+
+    var recaptured = [_]bool{ false, false };
+    var it = viewer.command_queue.iterator(.forward);
+    while (it.next()) |queued| {
+        if (queued.refresh_pane_id) |id| recaptured[id] = true;
+    }
+    try testing.expect(recaptured[0]);
+    try testing.expect(!recaptured[1]);
+    try testing.expect(hidden.stale);
+    try testing.expect(!viewer.staleIfShownLive(1));
+}
+
+test "a client resize captures only the current window's zoomed pane and leaves hidden ones to a recapture" {
+    inline for ([_]usize{ 2, 3 }) |count| {
+        var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+        defer viewer.deinit();
+        try testZoomedSplits(&viewer, count, 1);
+
+        try viewer.setClientSize(.{ .columns = 50, .rows = 25 }, TestAcceptCaptures{ .panes = &.{2} });
+        const actions = testCompleteResize(
+            &viewer,
+            testSplitSamples(count, false),
+            testSplitSamples(count, true),
+            &.{test_show_screen},
+        );
+        try expectNoRecapture(actions);
+        try expectShownKeyboard(viewer.panes.get(2).?);
+        for (0..count) |i| {
+            try testing.expect(!viewer.panes.get(2 * i + 1).?.stale);
+            if (i == 1) continue;
+            const hidden = viewer.panes.get(2 * i).?;
+            try testing.expect(hidden.stale);
+            try testing.expectEqual(25, hidden.terminal_owner.terminal.rows);
+        }
+
+        for (0..count) |i| {
+            if (i == 1) continue;
+            var buffer: [32]u8 = undefined;
+            const pause = try std.fmt.bufPrint(&buffer, "refresh-client -A '%{d}:pause'", .{2 * i});
+            try testing.expect(testCommandWith(testSelectWindow(&viewer, i), pause) != null);
+        }
+    }
+}
+
+const test_resize_sample = "list-panes -s -F '#{pane_id};#{pane_width};#{pane_height};#{cursor_x};#{cursor_y};" ++
+    "#{history_size};#{alternate_on};#{?#{||:#{&&:#{window_zoomed_flag},#{pane_active}},#{&&:#{pane_at_top}," ++
+    "#{pane_at_left}}},#{window_layout};#{?window_zoomed_flag,#{window_visible_layout},},;}'";
+
+/// Accepts only the client resize Remux sent before it captured screens.
+const TestAcceptPlainResize = struct {
+    pub fn submitClientResize(_: @This(), members: []const []const u8) !void {
+        var wire: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer wire.deinit();
+        try (Viewer.CommandGroup{ .members = members }).write(&wire.writer);
+        try testing.expectEqualStrings(
+            test_resize_sample ++ " ; refresh-client -C 50x25 ; " ++ test_resize_sample ++ "\n",
+            wire.writer.buffered(),
+        );
+    }
+};
+
+test "a current top/bottom or single-pane window sends today's resize whatever the hidden windows are" {
+    for ([_]usize{ 1, 2 }) |current| {
+        var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+        defer viewer.deinit();
+        viewer.state = .command_queue;
+        viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+        try viewer.windows.append(testing.allocator, try testZoomedWindow(
+            0,
+            test_split_layouts[0],
+            test_zoomed_layouts[0],
+            false,
+        ));
+        try viewer.windows.append(testing.allocator, try testZoomedWindow(
+            1,
+            "b5e5,50x41,0,0[50x20,0,0,2,50x20,0,21,3]",
+            test_zoomed_layouts[1],
+            current == 1,
+        ));
+        try viewer.windows.append(testing.allocator, try testResizeWindow(2, test_zoomed_layouts[2], current == 2));
+        _ = try testLivePane(&viewer, 1, 24, 41, "");
+        _ = try testLivePane(&viewer, 3, 50, 20, "");
+        for ([_]usize{ 0, 2, 4 }) |id| _ = try testLivePane(&viewer, id, 50, 41, testRows(0, 49, "\r\n"));
+
+        try viewer.setClientSize(.{ .columns = 50, .rows = 25 }, TestAcceptPlainResize{});
+        _ = testComplete(&viewer, testSplitSamples(1, false) ++
+            "\n%2;50;41;0;40;10;0;b5e5,50x41,0,0[50x20,0,0,2,50x20,0,21,3];a99f,50x41,0,0,2" ++
+            "\n%3;50;20;0;0;0;0;;\n%4;50;41;0;40;10;0;a9a1,50x41,0,0,4;");
+        _ = testComplete(&viewer, "");
+        const actions = testComplete(&viewer, testSplitSamples(1, true) ++
+            "\n%2;50;25;0;24;26;0;ff71,50x25,0,0[50x12,0,0,2,50x12,0,13,3];b59f,50x25,0,0,2" ++
+            "\n%3;50;12;0;0;0;0;;\n%4;50;25;0;24;26;0;b5a1,50x25,0,0,4;");
+        try expectNoRecapture(actions);
+        try testing.expect(viewer.resize_inflight == null);
+        for ([_]usize{ 2, 4 }) |id| {
+            const pane = viewer.panes.get(id).?;
+            try testing.expect(!pane.stale);
+            try expectScreen(pane, testRows(0, 24, "\n") ++ "R25", testRows(26, 48, "\n") ++ "R49");
+        }
+        try testing.expect(!viewer.panes.get(1).?.stale);
+        try testing.expect(!viewer.panes.get(3).?.stale);
+
+        // The hidden zoomed left/right pane is recaptured when it's shown.
+        const hidden = viewer.panes.get(0).?;
+        try testing.expect(hidden.stale);
+        try testing.expectEqual(25, hidden.terminal_owner.terminal.rows);
+        try testing.expect(testCommandWith(testSelectWindow(&viewer, 0), "refresh-client -A '%0:pause'") != null);
+    }
+}
+
+fn testCell(pane: *Viewer.Pane, x: size.CellCountInt, y: size.CellCountInt) @import("../../terminal/PageList.zig").Pin {
+    return pane.terminal_owner.terminal.screens.active.pages.pin(.{ .active = .{ .x = x, .y = y } }).?;
+}
+
+fn expectCellChar(pane: *Viewer.Pane, x: size.CellCountInt, y: size.CellCountInt, expected: u21) !void {
+    try testing.expectEqual(expected, testCell(pane, x, y).rowAndCell().cell.codepoint());
+}
+
+/// The cell's hyperlink URI and explicit id, or null if it has none.
+fn expectCellLink(
+    pane: *Viewer.Pane,
+    x: size.CellCountInt,
+    y: size.CellCountInt,
+    expected: ?struct { uri: []const u8, id: []const u8 = "" },
+) !void {
+    const pin = testCell(pane, x, y);
+    const cell = pin.rowAndCell().cell;
+    const page = pin.node.page();
+    const id = page.lookupHyperlink(cell) orelse {
+        try testing.expect(expected == null);
+        return;
+    };
+    const want = expected orelse return error.TestUnexpectedHyperlink;
+    const link = page.hyperlink_set.get(page.memory, id);
+    try testing.expectEqualStrings(want.uri, link.uri.slice(page.memory));
+    switch (link.id) {
+        .explicit => |explicit| try testing.expectEqualStrings(want.id, explicit.slice(page.memory)),
+        .implicit => try testing.expectEqualStrings(want.id, ""),
+    }
+}
+
+fn expectCellForeground(pane: *Viewer.Pane, x: size.CellCountInt, y: size.CellCountInt, palette: u8) !void {
+    const pin = testCell(pane, x, y);
+    try testing.expectEqual(
+        @as(@import("../../terminal/style.zig").Style.Color, .{ .palette = palette }),
+        pin.style(pin.rowAndCell().cell).fg_color,
+    );
+}
+
+/// A detour of pane 0 with the program's state set by `bytes`, drawing
+/// `screen` as tmux's screen; the cursor ends at (1,24).
+fn testDetourWith(viewer: *Viewer, bytes: []const u8, screen: []const u8) !*Viewer.Pane {
+    const pane = try testZoomedSplit(viewer, "3.5a", 41);
+    pane.stream.nextSlice(bytes);
+    try viewer.setClientSize(.{ .columns = 50, .rows = 25 }, TestAcceptCaptures{ .panes = &.{0} });
+    _ = testCompleteResize(viewer, test_show_before, test_show_after, &.{.{ .success = screen }});
+    try testing.expect(!pane.stale);
+    try testing.expect(resize.cursorMatches(&pane.terminal_owner.terminal, 1, 24));
+    return pane;
+}
+
+/// Recapture pane 1 (20x3) with the program's state set by `bytes`, drawing
+/// `screen` as tmux's screen; the cursor ends at (3,0).
+fn testRecaptureWith(viewer: *Viewer, bytes: []const u8, screen: []const u8) !*Viewer.Pane {
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    try viewer.windows.append(testing.allocator, try testResizeWindow(1, "9ede,20x10,0,0,1", true));
+    const pane = try testResizePane(viewer, 1, 3, bytes);
+    try viewer.refreshPane(1, TestAcceptPause{});
+    _ = testComplete(viewer, "");
+    _ = testComplete(viewer, "%1;20;3;3;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;zsh;/tmp");
+    for ([_][]const u8{ "", "", screen, "", "" }) |reply| _ = testComplete(viewer, reply);
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    return pane;
+}
+
+/// G1 is DEC line drawing and shifted in, as ncurses programs leave it.
+const test_dec_graphics = "\x1b)0\x0e";
+const test_open_link = "\x1b]8;id=prog;https://prog.example\x1b\\";
+const test_linked_screen = "A\x1b]8;;https://cap.example\x1b\\B\x1b]8;;\x1b\\C";
+
+test "a detour draws tmux's screen in its own character set and keeps the program's" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testDetourWith(&viewer, test_dec_graphics, "qqq");
+    for (0..3) |x| try expectCellChar(pane, @intCast(x), 0, 'q');
+    testOutput(&viewer, 0, "q");
+    try expectCellChar(pane, 1, 24, 0x2500);
+}
+
+test "a recapture draws tmux's screen in its own character set and keeps the program's" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testRecaptureWith(&viewer, test_dec_graphics, "qqq");
+    for (0..3) |x| try expectCellChar(pane, @intCast(x), 0, 'q');
+    testOutput(&viewer, 1, "q");
+    try expectCellChar(pane, 3, 0, 0x2500);
+}
+
+test "a detour draws tmux's screen with its own links and keeps the program's open link" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testDetourWith(&viewer, test_open_link, test_linked_screen);
+    try expectCellLink(pane, 0, 0, null);
+    try expectCellLink(pane, 1, 0, .{ .uri = "https://cap.example" });
+    try expectCellLink(pane, 2, 0, null);
+    testOutput(&viewer, 0, "D");
+    try expectCellLink(pane, 1, 24, .{ .uri = "https://prog.example", .id = "prog" });
+}
+
+test "a recapture draws tmux's screen with its own links and keeps the program's open link" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testRecaptureWith(&viewer, test_open_link, test_linked_screen);
+    try expectCellLink(pane, 0, 0, null);
+    try expectCellLink(pane, 1, 0, .{ .uri = "https://cap.example" });
+    try expectCellLink(pane, 2, 0, null);
+    testOutput(&viewer, 1, "D");
+    try expectCellLink(pane, 3, 0, .{ .uri = "https://prog.example", .id = "prog" });
+}
+
+test "a recapture on the alternate screen draws the normal screen without the program's state and keeps it" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    try viewer.windows.append(testing.allocator, try testResizeWindow(1, "9ede,20x10,0,0,1", true));
+    const pane = try testResizePane(&viewer, 1, 3, "\x1b[?1049h" ++ test_dec_graphics ++ test_open_link ++ "\x1b[31m");
+    try viewer.refreshPane(1, TestAcceptPause{});
+    _ = testComplete(&viewer, "");
+
+    // The normal screen tmux kept is replayed on the other screen, then the
+    // alternate screen.
+    for ([_][]const u8{ test_alternate_state, "", "qqq" ++ test_linked_screen, "ALT", "", "" }) |reply| {
+        _ = testComplete(&viewer, reply);
+    }
+    const t = &pane.terminal_owner.terminal;
+    try testing.expectEqual(ScreenSet.Key.alternate, t.screens.active_key);
+    const primary = t.screens.get(.primary).?;
+    for ("qqqA", 0..) |c, x| {
+        const pin = primary.pages.pin(.{ .active = .{ .x = @intCast(x), .y = 0 } }).?;
+        try testing.expectEqual(@as(u21, c), pin.rowAndCell().cell.codepoint());
+        try testing.expect(!pin.rowAndCell().cell.hyperlink);
+    }
+
+    testOutput(&viewer, 1, "q");
+    try expectCellChar(pane, 0, 0, 0x2500);
+    try expectCellLink(pane, 0, 0, .{ .uri = "https://prog.example", .id = "prog" });
+    try expectCellForeground(pane, 0, 0, 1);
+}
+
+test "a detour and a recapture keep the program's pen" {
+    {
+        var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+        defer viewer.deinit();
+        const pane = try testDetourWith(&viewer, "\x1b[31m", "\x1b[32mX");
+        try expectCellForeground(pane, 0, 0, 2);
+        testOutput(&viewer, 0, "Y");
+        try expectCellForeground(pane, 1, 24, 1);
+    }
+    {
+        var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+        defer viewer.deinit();
+        const pane = try testRecaptureWith(&viewer, "\x1b[31m", "\x1b[32mX");
+        try expectCellForeground(pane, 0, 0, 2);
+        testOutput(&viewer, 1, "Y");
+        try expectCellForeground(pane, 3, 0, 1);
+    }
+}
+
+fn expectGuesses(pane: *Viewer.Pane, expected: []const predict.Guess) !void {
+    try testing.expectEqualSlices(predict.Guess, expected, pane.predictor.guesses());
+    const owner = pane.terminal_owner;
+    try testing.expectEqualSlices(predict.Guess, expected, owner.prediction.slice());
+}
+
+test "viewer prediction confirmed by output" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try testLivePane(&viewer, 1, 20, 3, "$ ");
+    viewer.setPredictionRtt(200);
+
+    try testing.expect(viewer.typedInput(1, "a", 1000));
+    try expectGuesses(pane, &.{.{ .row = 0, .col = 2, .char = 'a' }});
+    try testing.expectEqual(predict.Cursor{ .row = 0, .col = 3 }, pane.terminal_owner.prediction.cursor.?);
+
+    testOutput(&viewer, 1, "a");
+    try expectGuesses(pane, &.{});
+    try testing.expect(pane.terminal_owner.prediction.cursor == null);
+    try expectCellChar(pane, 2, 0, 'a');
+}
+
+test "viewer prediction reset on recapture" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testRecaptureWith(&viewer, "", "$ ");
+    viewer.setPredictionRtt(200);
+    try testing.expect(viewer.typedInput(1, "a", 1000));
+    try testing.expectEqual(1, pane.predictor.guesses().len);
+
+    try viewer.refreshPane(1, TestAcceptPause{});
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "%1;20;3;3;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;zsh;/tmp");
+    for ([_][]const u8{ "", "", "$ ", "", "" }) |reply| _ = testComplete(&viewer, reply);
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    try expectGuesses(pane, &.{});
+}
+
+test "viewer prediction expires without output" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try testLivePane(&viewer, 1, 20, 3, "Password: ");
+    viewer.setPredictionRtt(200);
+
+    try testing.expect(viewer.typedInput(1, "s", 1000));
+    try testing.expectEqual(
+        Viewer.PredictionTick{ .changed = false, .pending = true },
+        viewer.expirePredictions(1100),
+    );
+    try testing.expectEqual(1, pane.predictor.guesses().len);
+
+    // 2 x 200 + 50 ms later, with no echo, the guess is a mismatch.
+    try testing.expectEqual(
+        Viewer.PredictionTick{ .changed = true, .pending = false },
+        viewer.expirePredictions(1451),
+    );
+    try expectGuesses(pane, &.{});
+
+    // Off until echo is seen: the next key at the prompt draws nothing.
+    try testing.expect(!viewer.typedInput(1, "e", 1500));
+    try expectGuesses(pane, &.{});
+}
+
+test "viewer does not predict a paste" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try testLivePane(&viewer, 1, 20, 3, "$ ");
+    viewer.setPredictionRtt(200);
+
+    try testing.expect(!viewer.typedInput(1, "\x1b[200~ls\x1b[201~", 1000));
+    try expectGuesses(pane, &.{});
+    try testing.expect(!viewer.typedInput(1, "ls -la", 1000));
+    try expectGuesses(pane, &.{});
+
+    // A burst after a guess starts a new epoch, clearing it.
+    try testing.expect(viewer.typedInput(1, "l", 1000));
+    try testing.expect(viewer.typedInput(1, "pasted", 1000));
+    try expectGuesses(pane, &.{});
+}
+
+test "viewer prediction off draws no guesses" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try testLivePane(&viewer, 1, 20, 3, "$ ");
+    viewer.setPredictionRtt(200);
+    try testing.expect(viewer.typedInput(1, "a", 1000));
+
+    viewer.setPredictionEnabled(false);
+    try expectGuesses(pane, &.{});
+    try testing.expect(!viewer.typedInput(1, "b", 1000));
+    try expectGuesses(pane, &.{});
+
+    viewer.setPredictionEnabled(true);
+    try testing.expect(viewer.typedInput(1, "c", 1000));
+    try testing.expectEqual(1, pane.predictor.guesses().len);
+}
+
+test "viewer predicts nothing on the alternate screen" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try testLivePane(&viewer, 1, 20, 3, "$ vim\r\n\x1b[?1049h");
+    viewer.setPredictionRtt(200);
+
+    try testing.expect(!viewer.typedInput(1, "i", 1000));
+    try expectGuesses(pane, &.{});
+}
+
+test "viewer prediction keys" {
+    try testing.expectEqual(predict.Key{ .char = 'a' }, predictionKey("a").?);
+    try testing.expectEqual(predict.Key{ .char = 0xe9 }, predictionKey("\xc3\xa9").?);
+    try testing.expectEqual(predict.Key.backspace, predictionKey("\x7f").?);
+    try testing.expectEqual(predict.Key.backspace, predictionKey("\x08").?);
+    try testing.expectEqual(predict.Key.left, predictionKey("\x1b[D").?);
+    try testing.expectEqual(predict.Key.right, predictionKey("\x1bOC").?);
+    try testing.expectEqual(predict.Key.other, predictionKey("\r").?);
+    try testing.expectEqual(predict.Key.other, predictionKey("ab").?);
+    try testing.expectEqual(predict.Key.other, predictionKey("\x1b[200~a\x1b[201~").?);
+    try testing.expect(predictionKey("") == null);
+}
+
+test "live output unwraps a passthrough kitty image" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    pane.phase = .live;
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+    const wire = "\x1bPtmux;\x1b\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\x1b\\\x1b\\";
+    for (0..wire.len) |i| {
+        var byte = [1]u8{wire[i]};
+        _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &byte } } });
+    }
+    const images = &pane.terminal_owner.terminal.screens.active.kitty_images;
+    try testing.expectEqual(@as(usize, 1), images.images.count());
+    var it = images.images.valueIterator();
+    const image = it.next().?;
+    try testing.expectEqual(@as(u32, 1), image.width);
+    try testing.expectEqual(@as(u32, 1), image.height);
+}
+
+test "live output keeps kitty graphics replies for the pane" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    pane.phase = .live;
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+    // A device status report is answered by tmux itself, so only the
+    // graphics reply is kept.
+    var data = "\x1b[6n\x1b_Gi=31,a=q,s=1,v=1,f=24;AAAA\x1b\\".*;
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &data } } });
+    try testing.expectEqualStrings("\x1b_Gi=31;OK\x1b\\", pane.replies.items);
+}
+
+test "live output stores a png kitty image" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    pane.phase = .live;
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+    // A 2x2 RGBA PNG, base64 encoded, sent as a plain (unwrapped) APC.
+    testOutput(&viewer, 1, "\x1b_Ga=T,f=100;iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEElEQVR4nGP4z8DwHwohFABFzAf5Zsv/OQAAAABJRU5ErkJggg==\x1b\\");
+    const images = &pane.terminal_owner.terminal.screens.active.kitty_images;
+    try testing.expectEqual(@as(usize, 1), images.images.count());
+    var it = images.images.valueIterator();
+    const image = it.next().?;
+    try testing.expectEqual(@as(u32, 2), image.width);
+    try testing.expectEqual(@as(u32, 2), image.height);
+}
+
+test "live output prints passthrough text as if written directly" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{ .cols = 10, .rows = 3 });
+    pane.phase = .live;
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+    var data = "a\x1bPtmux;hi\x1b\\b".*;
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &data } } });
+    const text = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.startsWith(u8, text, "ahib"));
+}
+
+test "pane resize keeps the cell pixel size" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{ .cols = 80, .rows = 24 });
+    pane.phase = .live;
+    pane.layout_cols = 80;
+    pane.layout_rows = 24;
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+    const t = &pane.terminal_owner.terminal;
+    t.width_px = 800;
+    t.height_px = 480;
+
+    // A layout change resizes the pane in cells only.
+    pane.layout_cols = 40;
+    pane.layout_rows = 12;
+    try viewer.reconcileGeometry();
+    try testing.expectEqual(40, t.cols);
+    try testing.expectEqual(12, t.rows);
+    try testing.expectEqual(400, t.width_px);
+    try testing.expectEqual(240, t.height_px);
+}
+
+test "kitty placement on a pane has a pixel size" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try Viewer.Pane.init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    pane.phase = .live;
+    viewer.panes.put(testing.allocator, 1, pane) catch |err| {
+        pane.deinit(testing.allocator);
+        return err;
+    };
+    const t = &pane.terminal_owner.terminal;
+    t.width_px = 100;
+    t.height_px = 100;
+
+    // A 1x2 RGB image stretched over 10 columns and 1 row of 10px cells.
+    testOutput(&viewer, 1, "\x1bPtmux;\x1b\x1b_Ga=T,t=d,f=24,i=1,s=1,v=2,c=10,r=1;////////\x1b\x1b\\\x1b\\");
+    const images = &t.screens.active.kitty_images;
+    const image = images.imageById(1).?;
+    var it = images.placements.iterator();
+    const placement = it.next().?.value_ptr.*;
+    const px = placement.pixelSize(image, t);
+    try testing.expectEqual(100, px.width);
+    try testing.expectEqual(10, px.height);
+}
+
+test "a recaptured pane keeps its kitty images" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    const pane = try testResizePane(&viewer, 1, 3, "");
+
+    // kitty-img's upload: a virtual placement through passthrough, then its placeholder cells.
+    testOutput(&viewer, 1, "\x1bPtmux;\x1b\x1b_Ga=T,U=1,i=7,q=2,f=24,s=1,v=1;AAAA\x1b\x1b\\\x1b\\");
+    const images = &pane.terminal_owner.terminal.screens.active.kitty_images;
+    try testing.expectEqual(@as(usize, 1), images.images.count());
+
+    // A recapture erases the screen, and with it the image.
+    const AcceptPause = struct {
+        pub fn submitPaneRefresh(_: @This(), _: []const []const u8) !void {}
+    };
+    try viewer.refreshPane(1, AcceptPause{});
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "%1;20;3;4;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;zsh;/tmp");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "SNAP");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+
+    // The image is back for the placeholder cells tmux's capture brings back.
+    const after = &pane.terminal_owner.terminal.screens.active.kitty_images;
+    try testing.expectEqual(@as(usize, 1), after.images.count());
+    try testing.expect(after.images.get(7) != null);
+    const contents = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("SNAP", contents);
+}
+
+test "a reconnect's new client brings back the kitty images the old one had" {
+    // The old client's pane got an image through passthrough.
+    var old = try Viewer.init(testing.io, testing.allocator, .{});
+    defer old.deinit();
+    old.state = .command_queue;
+    _ = try testResizePane(&old, 1, 3, "");
+    testOutput(&old, 1, "\x1bPtmux;\x1b\x1b_Ga=T,U=1,i=7,q=2,f=24,s=1,v=1;AAAA\x1b\x1b\\\x1b\\");
+
+    // The new client's pane starts with a terminal of its own, which never had it.
+    var new = try Viewer.init(testing.io, testing.allocator, .{});
+    defer new.deinit();
+    new.state = .command_queue;
+    new.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    const pane = try testResizePane(&new, 1, 3, "");
+    try testing.expectEqual(@as(usize, 0), pane.terminal_owner.terminal.screens.active.kitty_images.images.count());
+
+    const carried = try new.carryKittyImages(&old);
+    try testing.expectEqual(@as(usize, 1), carried.images);
+    try testing.expect(carried.bytes > 0);
+
+    // The pane hydrates; the image comes back for the placeholder cells tmux's capture brings back.
+    const AcceptPause = struct {
+        pub fn submitPaneRefresh(_: @This(), _: []const []const u8) !void {}
+    };
+    try new.refreshPane(1, AcceptPause{});
+    _ = testComplete(&new, "");
+    _ = testComplete(&new, "%1;20;3;4;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;zsh;/tmp");
+    _ = testComplete(&new, "");
+    _ = testComplete(&new, "");
+    _ = testComplete(&new, "SNAP");
+    _ = testComplete(&new, "");
+    _ = testComplete(&new, "");
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+    const images = &pane.terminal_owner.terminal.screens.active.kitty_images;
+    try testing.expectEqual(@as(usize, 1), images.images.count());
+    try testing.expect(images.images.get(7) != null);
+    // Sent again quietly: nothing for the program to read.
+    try testing.expectEqual(@as(usize, 0), pane.replies.items.len);
+}
+
+test "a recapture in the middle of a passthrough kitty upload prints none of it" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    const pane = try testResizePane(&viewer, 1, 3, "");
+
+    // A chunk of a kitty upload starts, wrapped for passthrough.
+    testOutput(&viewer, 1, "\x1bPtmux;\x1b\x1b_Ga=T,f=24,s=1,v=1,m=1;AAAA");
+
+    const AcceptPause = struct {
+        pub fn submitPaneRefresh(_: @This(), _: []const []const u8) !void {}
+    };
+    try viewer.refreshPane(1, AcceptPause{});
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "%1;20;3;4;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;zsh;/tmp");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "SNAP");
+    // tmux's pending capture: the start of the sequence it hasn't finished parsing, still wrapped.
+    _ = testComplete(&viewer, "\x1bPtmux;\x1b\x1b_Ga=T,f=24,s=1,v=1,m=1;AAAA");
+    _ = testComplete(&viewer, "");
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+
+    // The rest of the chunk, then text after it. None of the upload's base64 may show as text.
+    testOutput(&viewer, 1, "BBBB\x1b\x1b\\\x1b\\ok");
+    const contents = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("SNAPok", contents);
+}
+
+test "a passthrough another program's sequence breaks into prints none of its data" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    const pane = try testResizePane(&viewer, 1, 3, "");
+
+    // A second writer on the pane's tty lands a colour change inside an upload's chunk. tmux keeps the whole
+    // chunk as passthrough (its grid shows only "ok"), so the pane must not show the base64 after the break.
+    testOutput(&viewer, 1, "\x1bPtmux;\x1b\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b[31mBBBB\x1b\x1b\\\x1b\\ok");
+    const contents = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("ok", contents);
+}
+
+test "a recaptured pane does not swallow output after an unterminated passthrough" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    const pane = try testResizePane(&viewer, 1, 3, "");
+
+    // Live output leaves a tmux passthrough open.
+    testOutput(&viewer, 1, "\x1bPtmux;");
+
+    const AcceptPause = struct {
+        pub fn submitPaneRefresh(_: @This(), _: []const []const u8) !void {}
+    };
+    try viewer.refreshPane(1, AcceptPause{});
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "%1;20;3;4;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;zsh;/tmp");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "SNAP");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "");
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+
+    // A stale unwrapper would eat the ESC \\ that ends the title.
+    testOutput(&viewer, 1, "\x1b]2;t\x1b\\ok");
+    const contents = try pane.terminal_owner.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("SNAPok", contents);
+}
