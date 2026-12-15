@@ -1310,6 +1310,1052 @@ GHOSTTY_API bool ghostty_benchmark_cli(const char*, const char*);
   #pragma clang assume_nonnull end
 #endif
 
+// Remux additions: the terminal producer, the terminal surface and the
+// tmux control-mode client. Kept in one block so upstream changes to this
+// header merge cleanly.
+
+typedef struct ghostty_terminal* ghostty_terminal_t;
+typedef struct ghostty_terminal_producer* ghostty_terminal_producer_t;
+typedef struct ghostty_terminal_surface* ghostty_terminal_surface_t;
+
+// Opaque handles for the sans-I/O tmux control-mode embedding API.
+typedef struct ghostty_tmux_client* ghostty_tmux_client_t;
+typedef const struct ghostty_tmux_topology_view* ghostty_tmux_topology_view_t;
+
+// tmux control-mode embedding types
+
+typedef enum {
+  GHOSTTY_TMUX_RESULT_OK,
+  GHOSTTY_TMUX_RESULT_INVALID_INPUT,
+  GHOSTTY_TMUX_RESULT_OUT_OF_MEMORY,
+  GHOSTTY_TMUX_RESULT_NOT_READY,
+  GHOSTTY_TMUX_RESULT_CLOSED,
+  GHOSTTY_TMUX_RESULT_CLIENT_FAILED,
+  GHOSTTY_TMUX_RESULT_REENTRANT_FEED,
+  GHOSTTY_TMUX_RESULT_INVALID_COMMAND,
+  GHOSTTY_TMUX_RESULT_TOKEN_EXHAUSTED,
+  GHOSTTY_TMUX_RESULT_INVALID_CONSUMPTION,
+  GHOSTTY_TMUX_RESULT_PANE_UNKNOWN,
+  GHOSTTY_TMUX_RESULT_CALLBACK_ACTIVE,
+  GHOSTTY_TMUX_RESULT_WINDOW_UNKNOWN,
+} ghostty_tmux_result_e;
+
+typedef struct {
+  const uint8_t* ptr;
+  size_t len;
+} ghostty_tmux_bytes_s;
+
+typedef enum {
+  GHOSTTY_TMUX_ACTION_EXIT,
+  GHOSTTY_TMUX_ACTION_TOPOLOGY,
+  GHOSTTY_TMUX_ACTION_PANE_CHANGED,
+  GHOSTTY_TMUX_ACTION_COMMAND_COMPLETE,
+  GHOSTTY_TMUX_ACTION_INPUT_FAILED,
+  GHOSTTY_TMUX_ACTION_SUBSCRIPTION_CHANGED,
+  GHOSTTY_TMUX_ACTION_HISTORY_TRUNCATED,
+} ghostty_tmux_action_tag_e;
+
+typedef enum {
+  GHOSTTY_TMUX_EXIT_SERVER,
+  GHOSTTY_TMUX_EXIT_UNSUPPORTED_VERSION,
+  GHOSTTY_TMUX_EXIT_CLIENT_FAILURE,
+} ghostty_tmux_exit_reason_e;
+
+typedef enum {
+  GHOSTTY_TMUX_COMMAND_SUCCESS,
+  GHOSTTY_TMUX_COMMAND_ERROR_BLOCK,
+  GHOSTTY_TMUX_COMMAND_SKIPPED,
+} ghostty_tmux_command_status_e;
+
+typedef enum {
+  GHOSTTY_TMUX_PANE_HYDRATING,
+  GHOSTTY_TMUX_PANE_LIVE,
+} ghostty_tmux_pane_phase_e;
+
+typedef enum {
+  GHOSTTY_TMUX_TOPOLOGY_WINDOW,
+  GHOSTTY_TMUX_TOPOLOGY_PANE,
+} ghostty_tmux_topology_record_tag_e;
+
+typedef struct {
+  uint64_t id;
+  bool active;
+  bool zoomed;
+  size_t width;
+  size_t height;
+  uint64_t active_pane_id;
+  // Borrowed for the duration of the topology visitor callback.
+  ghostty_tmux_bytes_s name;
+} ghostty_tmux_window_record_s;
+
+typedef struct {
+  uint64_t id;
+  uint64_t window_id;
+  size_t x;
+  size_t y;
+  size_t width;
+  size_t height;
+  ghostty_tmux_pane_phase_e phase;
+  // Borrowed for the duration of the topology visitor callback.
+  ghostty_tmux_bytes_s current_command;
+  // Borrowed for the duration of the topology visitor callback.
+  ghostty_tmux_bytes_s current_path;
+} ghostty_tmux_pane_record_s;
+
+typedef union {
+  ghostty_tmux_window_record_s window;
+  ghostty_tmux_pane_record_s pane;
+} ghostty_tmux_topology_record_u;
+
+typedef struct {
+  ghostty_tmux_topology_record_tag_e tag;
+  ghostty_tmux_topology_record_u value;
+} ghostty_tmux_topology_record_s;
+
+typedef struct {
+  uint64_t token;
+  ghostty_tmux_command_status_e status;
+  ghostty_tmux_bytes_s body;
+  uint64_t cause_token;
+} ghostty_tmux_command_completion_s;
+
+typedef struct {
+  ghostty_tmux_topology_view_t view;
+  ghostty_tmux_bytes_s session_name;
+} ghostty_tmux_topology_action_s;
+
+typedef struct {
+  ghostty_tmux_exit_reason_e reason;
+  // Human-readable tmux %exit detail for SERVER, the rejected version for
+  // UNSUPPORTED_VERSION, and empty for CLIENT_FAILURE.
+  ghostty_tmux_bytes_s detail;
+} ghostty_tmux_exit_action_s;
+
+typedef struct {
+  uint64_t pane_id;
+  // The pane's program set synchronized output (mode 2026) and hasn't reset
+  // it, so the pane's renderer draws nothing new. The terminal has no clock: a
+  // hold whose reset never arrives lasts until
+  // ghostty_tmux_client_end_render_hold ends it after a timeout.
+  bool render_hold;
+  // Counts the holds the pane's output has begun. A hold that ends and begins
+  // again between two reports is a new hold, whose timeout starts again.
+  uint64_t render_hold_generation;
+} ghostty_tmux_pane_change_s;
+
+// A format the host subscribed to with `refresh-client -B` has a new value.
+// Both are borrowed for the duration of the action callback.
+typedef struct {
+  ghostty_tmux_bytes_s name;
+  ghostty_tmux_bytes_s value;
+} ghostty_tmux_subscription_changed_s;
+
+// A pane's history capture was too large for the control parser to keep, so
+// the pane is captured again with fewer rows once it's live; the rows above
+// those are lost.
+typedef struct {
+  uint64_t pane_id;
+  // The rows of history the dropped capture asked for.
+  uint64_t requested_rows;
+  // The rows the next capture asks for.
+  uint64_t kept_rows;
+  // The size of the dropped reply, in bytes as tmux sent them.
+  uint64_t dropped_bytes;
+} ghostty_tmux_history_truncated_s;
+
+typedef union {
+  ghostty_tmux_exit_action_s exit;
+  ghostty_tmux_topology_action_s topology;
+  ghostty_tmux_pane_change_s pane_change;
+  ghostty_tmux_command_completion_s command;
+  ghostty_tmux_bytes_s input_failure;
+  ghostty_tmux_subscription_changed_s subscription_change;
+  ghostty_tmux_history_truncated_s history_truncation;
+} ghostty_tmux_action_u;
+
+typedef struct {
+  ghostty_tmux_action_tag_e tag;
+  ghostty_tmux_action_u value;
+} ghostty_tmux_action_s;
+
+typedef void (*ghostty_tmux_action_cb)(void*, const ghostty_tmux_action_s*);
+typedef void (*ghostty_tmux_topology_visitor_cb)(
+    void*,
+    const ghostty_tmux_topology_record_s*);
+
+typedef struct {
+  void* userdata;
+  ghostty_tmux_action_cb action_cb;
+  // Unset requests all available remote history. Set with zero skips the
+  // remote history capture.
+  bool history_line_limit_is_set;
+  size_t history_line_limit;
+  // Local terminal scrollback capacity in bytes. Zero disables scrollback.
+  size_t max_scrollback;
+  // Optional initial control-client grid. Zero/zero leaves sizing to tmux;
+  // otherwise both dimensions must be nonzero.
+  uint16_t initial_columns;
+  uint16_t initial_rows;
+} ghostty_tmux_client_config_s;
+
+// Generic producer for a terminal without a PTY or subprocess.
+
+typedef enum {
+  GHOSTTY_TERMINAL_PRODUCER_RESULT_OK,
+  GHOSTTY_TERMINAL_PRODUCER_RESULT_INVALID_INPUT,
+  GHOSTTY_TERMINAL_PRODUCER_RESULT_OUT_OF_MEMORY,
+  GHOSTTY_TERMINAL_PRODUCER_RESULT_SEMANTIC_FAILURE,
+} ghostty_terminal_producer_result_e;
+
+typedef struct {
+  uint16_t columns;
+  uint16_t rows;
+  size_t max_scrollback;
+} ghostty_terminal_producer_config_s;
+
+// Renderer-only surface over an externally supplied ghostty_terminal_t.
+
+typedef enum {
+  GHOSTTY_TERMINAL_SURFACE_RESULT_OK,
+  GHOSTTY_TERMINAL_SURFACE_RESULT_INVALID_INPUT,
+  GHOSTTY_TERMINAL_SURFACE_RESULT_OUT_OF_MEMORY,
+  GHOSTTY_TERMINAL_SURFACE_RESULT_RENDERER_IN_USE,
+  GHOSTTY_TERMINAL_SURFACE_RESULT_FAILED,
+} ghostty_terminal_surface_result_e;
+
+typedef enum {
+  // The complete encoded payload was accepted by write_cb, or a read operation
+  // returned its owned result.
+  GHOSTTY_TERMINAL_SURFACE_INPUT_SENT,
+  // The operation was valid but intentionally produced no payload. This also
+  // covers local interaction and deduplicated remote mouse motion.
+  GHOSTTY_TERMINAL_SURFACE_INPUT_CONSUMED_NO_OUTPUT,
+  // The input was not locally accepted, was unencodable, or write_cb rejected
+  // the complete payload.
+  GHOSTTY_TERMINAL_SURFACE_INPUT_NOT_ACCEPTED,
+  // No write_cb was configured.
+  GHOSTTY_TERMINAL_SURFACE_INPUT_UNAVAILABLE,
+  GHOSTTY_TERMINAL_SURFACE_INPUT_INVALID_INPUT,
+  GHOSTTY_TERMINAL_SURFACE_INPUT_OUT_OF_MEMORY,
+} ghostty_terminal_surface_input_result_e;
+
+typedef struct {
+  uint64_t total;
+  uint64_t offset;
+  uint64_t len;
+  double cell_offset;
+} ghostty_terminal_surface_scrollbar_s;
+
+typedef enum {
+  GHOSTTY_TERMINAL_SURFACE_SCROLL_ROUTE_VIEWPORT,
+  GHOSTTY_TERMINAL_SURFACE_SCROLL_ROUTE_ALTERNATE_SCREEN_CURSOR,
+  GHOSTTY_TERMINAL_SURFACE_SCROLL_ROUTE_REMOTE_MOUSE,
+} ghostty_terminal_surface_scroll_route_e;
+
+typedef struct {
+  ghostty_terminal_surface_scrollbar_s scrollbar;
+  ghostty_terminal_surface_scroll_route_e route;
+  bool mouse_captured;
+  bool has_selection;
+} ghostty_terminal_surface_interaction_state_s;
+
+typedef enum {
+  GHOSTTY_TERMINAL_SURFACE_SELECTION_ENDPOINT_START = 0,
+  GHOSTTY_TERMINAL_SURFACE_SELECTION_ENDPOINT_END = 1,
+} ghostty_terminal_surface_selection_endpoint_e;
+
+// Point-in-time presentation geometry for one terminal cell. Coordinates use
+// the full surface's top-left backing-pixel origin and therefore include
+// surface padding. Fractional viewport scrolling is reflected in y_px. When
+// visible is true, the full unclipped cell rectangle intersects the terminal-
+// grid clip. When visible is false, all geometry fields are zero.
+typedef struct {
+  double x_px;
+  double y_px;
+  uint32_t width_px;
+  uint32_t height_px;
+  bool visible;
+} ghostty_terminal_surface_cell_geometry_s;
+
+// start and end preserve Ghostty's canonical endpoint roles. They are not
+// ordered by content position and are not swapped when a selection crosses
+// over. rectangle identifies canonical block-selection semantics. Geometry is
+// only a presentation snapshot: re-query after terminal output or reflow,
+// viewport or fractional-scroll changes, surface size/config changes, or an
+// active-screen change. No terminal/grid reference escapes this value.
+typedef struct {
+  ghostty_terminal_surface_cell_geometry_s start;
+  ghostty_terminal_surface_cell_geometry_s end;
+  bool active;
+  bool rectangle;
+} ghostty_terminal_surface_selection_snapshot_s;
+
+// Called synchronously from draw or asynchronously from renderer/GPU completion
+// work. The callback must be thread-safe and may only record the value or signal
+// other work. It must not call any ghostty_terminal_surface_* function. Userdata
+// must remain valid until ghostty_terminal_surface_free returns.
+typedef void (*ghostty_terminal_surface_renderer_health_cb)(
+    void*,
+    ghostty_action_renderer_health_e);
+
+// Called synchronously by terminal-surface input operations on the
+// presentation-owner thread. The bytes are borrowed only for the callback;
+// copy or enqueue them before returning true. True means the complete payload
+// was admitted; false rejects it. The callback must not call any
+// ghostty_terminal_surface_* function. write_cb and userdata must remain valid
+// until ghostty_terminal_surface_free returns.
+typedef bool (*ghostty_terminal_surface_write_cb)(
+    void*,
+    const uint8_t*,
+    size_t);
+
+typedef struct {
+  ghostty_platform_e platform_tag;
+  ghostty_platform_u platform;
+  void* userdata;
+  ghostty_terminal_surface_renderer_health_cb renderer_health_cb;
+  ghostty_terminal_surface_write_cb write_cb;
+  double scale_factor;
+  float font_size;
+  uint32_t width_px;
+  uint32_t height_px;
+  bool visible;
+  bool focused;
+  // While the program has requested neither the Kitty keyboard protocol nor
+  // modifyOtherKeys, encode Ctrl or Shift with Escape, Tab and Enter as a plain
+  // terminal does (xterm's defaults, which tmux also sends) instead of the
+  // fixterms forms. For hosts that may not see every keyboard mode a program
+  // set, such as a tmux client attaching late.
+  bool plain_legacy_keys;
+  // With plain_legacy_keys, Shift+Enter sends LF instead of CR.
+  bool shift_enter_line_feed;
+} ghostty_terminal_surface_config_s;
+
+// Returns the default producer configuration: 80 columns, 24 rows, and 10,000
+// bytes of scrollback. Zero max_scrollback disables scrollback.
+GHOSTTY_API ghostty_terminal_producer_config_s
+ghostty_terminal_producer_config_new(void);
+// Creates a new terminal and its persistent VT parser without a PTY,
+// subprocess, transport, callbacks, or renderer. All calls for one producer
+// must be serialized by the caller. Feed input is length-delimited, preserves
+// parser state across calls, and does not notify renderers. After feeding a
+// terminal with a live surface, the host calls
+// ghostty_terminal_surface_terminal_changed explicitly.
+GHOSTTY_API ghostty_terminal_producer_result_e ghostty_terminal_producer_new(
+    const ghostty_terminal_producer_config_s*,
+    ghostty_terminal_producer_t*);
+// Returns the producer's canonical terminal with one retained reference. The
+// caller releases it exactly once with ghostty_terminal_release. Producer,
+// retained terminal, and terminal surface may be freed in any order.
+GHOSTTY_API ghostty_terminal_producer_result_e
+ghostty_terminal_producer_retain_terminal(
+    ghostty_terminal_producer_t,
+    ghostty_terminal_t*);
+// Data is borrowed only for this call. A NULL data pointer is valid only when
+// len is zero. Embedded NUL bytes are passed unchanged to the VT parser. The
+// producer does not attach to or mutate other terminals.
+//
+// Returns SEMANTIC_FAILURE when the parser could not apply part of the input
+// (for example an allocation failure). The producer is then poisoned: every
+// later feed or resize returns SEMANTIC_FAILURE without changing the terminal.
+// The retained terminal stays valid for display; the host replaces the
+// producer and feeds a fresh baseline.
+GHOSTTY_API ghostty_terminal_producer_result_e ghostty_terminal_producer_feed(
+    ghostty_terminal_producer_t,
+    const uint8_t*,
+    size_t);
+// Resizes the producer's terminal in place to columns x rows with the given
+// cell pixel size, keeping the parser state, the retained terminal and any
+// renderer attached to it. All four values must be nonzero; invalid input is
+// rejected without changing the terminal. A same-size call still applies the
+// cell pixel size. The terminal's usual resize effects apply (the scroll
+// region and synchronized output are reset). The host keeps any live surface
+// in step with the new size. An allocation failure poisons the producer
+// (SEMANTIC_FAILURE).
+GHOSTTY_API ghostty_terminal_producer_result_e ghostty_terminal_producer_resize(
+    ghostty_terminal_producer_t,
+    uint16_t columns,
+    uint16_t rows,
+    uint32_t cell_width_px,
+    uint32_t cell_height_px);
+// Resizes as ghostty_terminal_producer_resize does, then feeds data as
+// ghostty_terminal_producer_feed does, under one hold of the terminal lock: a
+// renderer never observes the resized terminal before the content written for
+// its new size. Input is validated before anything changes; a resize that is
+// rejected or fails feeds nothing. A SEMANTIC_FAILURE from the feed leaves the
+// terminal at the new size, poisoned, as for a plain feed.
+GHOSTTY_API ghostty_terminal_producer_result_e
+ghostty_terminal_producer_resize_and_feed(
+    ghostty_terminal_producer_t,
+    uint16_t columns,
+    uint16_t rows,
+    uint32_t cell_width_px,
+    uint32_t cell_height_px,
+    const uint8_t*,
+    size_t);
+GHOSTTY_API void ghostty_terminal_producer_free(ghostty_terminal_producer_t);
+GHOSTTY_API void ghostty_terminal_release(ghostty_terminal_t);
+
+// Sans-I/O tmux control-mode client. The host owns the transport and must
+// serialize all calls for one client. Action payloads, exit details, command
+// response bodies, input failure bodies, session names, and topology views are
+// borrowed only for the action callback. The callback may visit topology,
+// enqueue commands, send pane input, refresh a pane, read outbound bytes, or
+// retain a pane terminal.
+// It must not feed, consume, or free the client. Reentrant feed is rejected;
+// consume and free are rejected while a callback is active.
+GHOSTTY_API ghostty_tmux_client_config_s ghostty_tmux_client_config_new(void);
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_new(
+    const ghostty_tmux_client_config_s*,
+    ghostty_tmux_client_t*);
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_free(
+    ghostty_tmux_client_t);
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_feed(
+    ghostty_tmux_client_t,
+    const uint8_t*,
+    size_t);
+
+// The returned outbound bytes are borrowed until the next feed, consume, or
+// free call, or the next call that queues commands or input: enqueue, pane
+// input, refresh_pane, refresh_window_pane_metadata, or set_client_size.
+// Outbound read inside an action callback is valid only for that callback and
+// is invalidated immediately by a callback enqueue; the active feed may also
+// enqueue after the callback returns. Hosts should
+// normally read outbound after feed returns. A transport may consume a
+// successfully written prefix and retrieve the remaining suffix again.
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_outbound(
+    ghostty_tmux_client_t,
+    ghostty_tmux_bytes_s*);
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_consume(
+    ghostty_tmux_client_t,
+    size_t);
+
+// A standalone command is emitted as one newline-delimited command group.
+// Repeated calls share the same outbound buffer and may be written together.
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_enqueue_command(
+    ghostty_tmux_client_t,
+    ghostty_tmux_bytes_s,
+    uint64_t*);
+
+// Members are joined with semicolons into one dependent tmux command group.
+// Each returned token receives an ordered completion. If one member errors,
+// later members are reported as SKIPPED with cause_token identifying it.
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_enqueue_command_group(
+    ghostty_tmux_client_t,
+    const ghostty_tmux_bytes_s*,
+    size_t,
+    uint64_t*);
+
+// Sends already-encoded terminal bytes to a known pane as one standalone
+// send-keys -H command. Every byte is represented as two lowercase hex digits.
+// Empty input is a successful no-op after client and pane validation. A tmux
+// rejection is reported as GHOSTTY_TMUX_ACTION_INPUT_FAILED with a borrowed
+// error body; successful responses do not emit an action.
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_send_pane_input(
+    ghostty_tmux_client_t,
+    uint64_t,
+    const uint8_t*,
+    size_t);
+
+// Sends nonempty already-encoded terminal bytes exactly as above, but reports
+// this command through COMMAND_COMPLETE and writes its correlation token to
+// the final argument. This is for callers that must sequence later input after
+// tmux has completed this exact send-keys command.
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_send_pane_input_tracked(
+    ghostty_tmux_client_t,
+    uint64_t,
+    const uint8_t*,
+    size_t,
+    uint64_t*);
+
+// Pastes nonempty UTF-8 text into a known pane the way tmux pastes a buffer.
+// tmux, which knows the pane's modes, wraps the text in a bracketed paste when
+// the pane's program asked for one, and either way sends each line feed as a
+// carriage return, so a CRLF line end reaches the program as one carriage
+// return; the host needs no knowledge of the pane's paste mode. Bytes unsafe
+// in a paste are replaced as terminal_surface_paste replaces them, and invalid
+// UTF-8 is rejected.
+//
+// The paste goes where typing into the pane would. A pane in a tmux mode takes
+// no input, so the pane leaves its mode first. When the pane has
+// synchronize-panes on, the panes tmux copies its input to are pasted into as
+// well, each bracketed by its own program's request. Those are panes of the
+// pane's window as its layout was last reported; tmux decides for each as it
+// gets there.
+//
+// Everything the paste takes is queued by this call, in one piece and in
+// order. Input sent after it, with no wait, reaches tmux after all of it, and
+// so reaches panes that have the text.
+//
+// The paste reports through COMMAND_COMPLETE with the correlation token
+// written to the final argument, when tmux has run the paste. A pane whose
+// program has exited, whose input is turned off, or that has gone, takes no
+// text, as typing into it takes none: tmux checks that itself as it runs the
+// paste. From tmux 3.2 the completion is an error when tmux made no paste into
+// the pane: for one of those, or because tmux refused the paste. tmux 3.1
+// gives that answer to no command, so there the completion is a success all
+// the same.
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_paste_pane(
+    ghostty_tmux_client_t,
+    uint64_t,
+    const uint8_t*,
+    size_t,
+    uint64_t*);
+
+// Rehydrates one live pane into its existing canonical terminal. This does not
+// select, zoom, or otherwise change tmux presentation. Enqueue any required
+// presentation command immediately before this call; both operations remain in
+// one ordered outbound buffer. The pane stays LIVE and its terminal keeps its
+// current contents while the refresh is in flight; no PANE_CHANGED action is
+// emitted for it until the next one reports completion. The refreshed
+// grid/screens/scrollback/parser state and the pane geometry captured by the
+// refresh group replace the contents in one step, with the same terminal
+// identity. Dynamic OSC colors, palette entries, title, pwd, and live
+// protocol/mode state not represented by tmux pane state are preserved. The
+// client also refreshes panes on its own when tmux resized them in a way their
+// terminals can't follow. If an in-flight refresh member fails, no false
+// PANE_CHANGED is emitted and the terminal keeps its last contents until
+// authoritative topology removes the pane. Other panes and independent
+// commands remain usable.
+// NOT_READY means the client or pane cannot accept a refresh yet; PANE_UNKNOWN
+// means the pane is not tracked.
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_refresh_pane(
+    ghostty_tmux_client_t,
+    uint64_t);
+
+// As ghostty_tmux_client_refresh_pane, for a pane whose own history still
+// holds, as one a pane switch resized: its screens are taken first and its
+// PANE_CHANGED comes after one round trip; tmux's history follows without
+// holding the pane, and replaces the pane's only where it joins cleanly (else
+// the pane is recaptured in full). A pane it can't do that for (alternate
+// screen, no history, a stale primary) gets the full refresh. Same results.
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_refresh_pane_screen_first(
+    ghostty_tmux_client_t,
+    uint64_t);
+
+// Resizes the control client with refresh-client -C, bracketed by pane samples
+// in one command line. When the reply arrives each pane's terminal repeats
+// tmux's resize with tmux's own row rules, and a pane it can't follow exactly
+// is recaptured from tmux. While a resize or recapture is in flight only the
+// newest size is kept and sent afterwards. NOT_READY means the client cannot
+// accept commands yet; INVALID_INPUT means a zero dimension.
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_set_client_size(
+    ghostty_tmux_client_t,
+    uint16_t,
+    uint16_t);
+
+// Refreshes current command and path metadata for every pane in one known
+// window using one list-panes command. Terminal contents, pane phases, and tmux
+// presentation are unchanged. Updated metadata is reported through TOPOLOGY
+// only when a value changed. A tmux-side failure is nonfatal and leaves the
+// last observed metadata intact. WINDOW_UNKNOWN means the window is not in the
+// current topology.
+GHOSTTY_API ghostty_tmux_result_e
+ghostty_tmux_client_refresh_window_pane_metadata(
+    ghostty_tmux_client_t,
+    uint64_t);
+
+// The topology view is valid only during its topology action callback. The
+// visitor receives each window followed by its panes in layout order.
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_topology_visit(
+    ghostty_tmux_topology_view_t,
+    void*,
+    ghostty_tmux_topology_visitor_cb);
+
+// What a pane's tmux passthroughs have done since it was tracked, for
+// diagnostics: passthroughs begun and ended, lone ESCs inside one (another
+// sequence breaking in, which garbles the passthrough's data), recaptures
+// that came while one was open, and up to 32 bytes of output around the first
+// break.
+typedef struct {
+  uint32_t begins;
+  uint32_t ends;
+  uint32_t foreign_escapes;
+  uint32_t recaptures_inside;
+  uint8_t first_break[32];
+  uint8_t first_break_len;
+} ghostty_tmux_pane_passthrough_stats_s;
+
+// Fill `out` with the pane's passthrough counts. PANE_UNKNOWN means the pane
+// is not tracked.
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_pane_passthrough_stats(
+    ghostty_tmux_client_t client,
+    uint64_t pane_id,
+    ghostty_tmux_pane_passthrough_stats_s* out);
+
+// Take the kitty image uploads `from`'s panes kept, for `to`'s panes of the
+// same ids to send to their terminals as they hydrate: after a reconnect, the
+// new client gets the images the old one had (tmux keeps no passthrough
+// data). Call it once the new client exists and before its panes hydrate;
+// `from` is left without them. `images_out` and `bytes_out`, when not NULL,
+// get how many uploads were taken and their size.
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_carry_kitty_images(
+    ghostty_tmux_client_t to,
+    ghostty_tmux_client_t from,
+    uint64_t* images_out,
+    uint64_t* bytes_out);
+
+// Ends a pane's render hold (see ghostty_tmux_pane_change_s), as a terminal's
+// process runtime does when a program doesn't reset synchronized output within
+// its timeout. Wake the pane's renderer afterwards. PANE_UNKNOWN means the pane
+// is not tracked.
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_end_render_hold(
+    ghostty_tmux_client_t,
+    uint64_t);
+
+// Local echo prediction. Keys sent with send_pane_input are guessed onto the
+// pane's terminal before their echo arrives, once the round trip set here is
+// 30 ms or more, and drawn with a faint underline. set_prediction(false)
+// clears every guess. expire_predictions drops guesses whose echo is overdue
+// (2 x RTT + 50 ms) on the client's own clock: call it every 50 to 100 ms
+// while it reports pending, even with no output, and redraw the pane surfaces
+// when it reports changed. Wake a pane's renderer after sending it a key.
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_set_rtt(
+    ghostty_tmux_client_t,
+    uint32_t);
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_set_prediction(
+    ghostty_tmux_client_t,
+    bool);
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_expire_predictions(
+    ghostty_tmux_client_t,
+    bool* changed,
+    bool* pending);
+
+// A retained pane terminal is the canonical Ghostty terminal owned by the
+// control client, not a copy. It may outlive its pane and client and must be
+// released exactly once by the caller.
+GHOSTTY_API ghostty_tmux_result_e ghostty_tmux_client_retain_pane_terminal(
+    ghostty_tmux_client_t,
+    uint64_t,
+    ghostty_terminal_t*);
+
+// Renderer-only surface over an existing terminal. The app supplies shared
+// configuration and font resources and must outlive the surface. The platform
+// view is unretained and must also outlive the surface. Creation snapshots the
+// app configuration, theme, content scale, and keyboard-layout-derived
+// OptionAsAlt policy. Creation also applies the app's configured terminal color
+// defaults to the supplied canonical terminal while preserving program-owned
+// OSC color overrides. The supplied terminal remains caller-owned because the
+// surface retains its own reference.
+//
+// width_px and height_px are required exact nonzero backing-pixel dimensions of
+// the already-sized platform view. These calls notify the renderer; they do not
+// resize the native view. The host must resize the view first and then report
+// matching dimensions.
+//
+// Presentation setters, input, draw, size, and free must be serialized by one
+// presentation owner. For UIKit and AppKit platform views, that owner is the
+// main thread. terminal_changed may run concurrently after the terminal
+// mutation was published under its mutex, but every such call must finish and
+// no new call may begin before free. Free stops and joins the renderer and
+// neutralizes any platform-layer callback into renderer state before
+// returning. Input callbacks must return before free begins. If
+// terminal_changed or a presentation setter returns non-OK, its wake may have
+// failed after work was admitted; a host keeping the surface must retry the
+// same notification or value. Input never returns a failure after write_cb
+// accepts bytes, because a retry would duplicate input; renderer wake failures
+// are logged instead.
+GHOSTTY_API ghostty_terminal_surface_config_s
+ghostty_terminal_surface_config_new(void);
+
+// Synchronously measures the exact geometry terminal_surface_new will use for
+// the same dimensions, scale, font-size override, and unchanged app
+// configuration. This only prepares font metrics and renderer geometry: it
+// does not read or require the config's platform view, callbacks, userdata,
+// terminal, renderer/GPU resources, or native view. Inputs are borrowed for the
+// call and out is written only on success. Call this on the app/presentation-
+// owner thread and serialize it with app config updates, app destruction, and
+// all surface creation using the same app.
+GHOSTTY_API ghostty_terminal_surface_result_e ghostty_terminal_surface_measure(
+    ghostty_app_t,
+    const ghostty_terminal_surface_config_s*,
+    ghostty_surface_size_s*);
+
+GHOSTTY_API ghostty_terminal_surface_result_e ghostty_terminal_surface_new(
+    ghostty_app_t,
+    ghostty_terminal_t,
+    const ghostty_terminal_surface_config_s*,
+    ghostty_terminal_surface_t*);
+// Re-snapshots the owning app's current configuration in place. The terminal,
+// renderer thread, platform view, callbacks, selection, viewport, and
+// per-surface font-size override are retained. Config-owned color defaults are
+// updated while OSC overrides survive. This never changes canonical terminal
+// geometry and performs no terminal I/O. Serialize with app config updates and
+// all presentation-owner operations. A non-OK result leaves the surface and
+// terminal configuration unchanged; retrying the same update is safe.
+GHOSTTY_API ghostty_terminal_surface_result_e
+ghostty_terminal_surface_update_config(ghostty_terminal_surface_t);
+GHOSTTY_API void ghostty_terminal_surface_free(ghostty_terminal_surface_t);
+GHOSTTY_API ghostty_terminal_surface_result_e ghostty_terminal_surface_draw(
+    ghostty_terminal_surface_t);
+// Asynchronously rebuild and publish a frame from the current terminal state.
+// This works while the surface is hidden and does not change visibility or
+// focus. Multiple requests queued before the renderer wakes may be coalesced.
+GHOSTTY_API ghostty_terminal_surface_result_e
+ghostty_terminal_surface_request_frame(ghostty_terminal_surface_t);
+GHOSTTY_API ghostty_terminal_surface_result_e
+ghostty_terminal_surface_terminal_changed(ghostty_terminal_surface_t);
+GHOSTTY_API ghostty_terminal_surface_result_e
+ghostty_terminal_surface_set_visible(ghostty_terminal_surface_t, bool);
+GHOSTTY_API ghostty_terminal_surface_result_e
+ghostty_terminal_surface_set_focused(ghostty_terminal_surface_t, bool);
+// Runtime dimensions must also be nonzero. Resize the platform view first and
+// pass its matching backing-pixel dimensions.
+GHOSTTY_API ghostty_terminal_surface_result_e ghostty_terminal_surface_set_size(
+    ghostty_terminal_surface_t,
+    uint32_t,
+    uint32_t);
+// Draws rows presentation rows below the canonical grid, for chrome the host
+// lays over the bottom of the surface. While scrolled back they show the
+// history below the viewport; at the bottom they stay blank. Size the platform
+// view to include them. Canonical terminal geometry is unchanged.
+GHOSTTY_API ghostty_terminal_surface_result_e
+ghostty_terminal_surface_set_bottom_overscan_rows(ghostty_terminal_surface_t,
+                                                  uint16_t);
+// Draws rows presentation rows above the canonical grid, for chrome the host
+// lays over the top of the surface. They show the history above the viewport
+// where there is any and are blank otherwise, so the grid's first row starts
+// rows cells below the top padding. Points passed to the pointer, selection,
+// link and image calls, and cursor and selection geometry, account for them.
+// Size the platform view to include them. Canonical terminal geometry is
+// unchanged.
+GHOSTTY_API ghostty_terminal_surface_result_e
+ghostty_terminal_surface_set_top_overscan_rows(ghostty_terminal_surface_t,
+                                               uint16_t);
+// columns and rows are the desired presentation grid. Resizing presentation
+// never mutates the canonical terminal geometry.
+GHOSTTY_API ghostty_terminal_surface_result_e ghostty_terminal_surface_size(
+    ghostty_terminal_surface_t,
+    ghostty_surface_size_s*);
+
+// Returns one synchronized snapshot of scrollbar geometry, fractional top-row
+// presentation offset, input routing, effective mouse capture, and selection.
+GHOSTTY_API ghostty_terminal_surface_result_e
+ghostty_terminal_surface_interaction_state(
+    ghostty_terminal_surface_t,
+    ghostty_terminal_surface_interaction_state_s*);
+
+// Normalizes cell_offset into row carry plus [0, 1), clamps to the available
+// scrollbar range, and returns the exact state published by the operation.
+// Reaching the bottom resets cell_offset to zero. Non-finite offsets are
+// invalid, as is a row that cannot be represented by the host address size.
+// If renderer notification fails, the updated state remains published and is
+// still written to the output pointer. Repeating the same position is a
+// side-effect-free no-op and does not retry notification; call
+// ghostty_terminal_surface_terminal_changed to retry the wake.
+GHOSTTY_API ghostty_terminal_surface_result_e
+ghostty_terminal_surface_scroll_to_position(
+    ghostty_terminal_surface_t,
+    uint64_t,
+    double,
+    ghostty_terminal_surface_interaction_state_s*);
+
+// Sets the row the viewport stops at instead of following the bottom past
+// it, in the row space of the scrollbar's offset, or clears it when enabled
+// is false. While the primary screen's viewport follows its bottom, output
+// that takes the bottom's top row past the limit's row stops the viewport
+// there, under the terminal's lock, before the renderer draws it; the limit
+// is then used up and the viewport keeps that row as output comes. The
+// limit tracks its row's text as history moves, and goes if that row leaves
+// the history. Scrolling to a position, typing, pasting and a scroll gesture
+// clear it. *out_set is true when a limit is set: never on the alternate
+// screen, nor for a row past the screen's end. Doesn't wake the renderer.
+GHOSTTY_API ghostty_terminal_surface_result_e
+ghostty_terminal_surface_set_follow_limit(ghostty_terminal_surface_t,
+                                          bool,
+                                          uint64_t,
+                                          bool*);
+
+// Returns the current canonical selection and endpoint geometry without
+// changing terminal state or waking the renderer.
+GHOSTTY_API ghostty_terminal_surface_result_e
+ghostty_terminal_surface_selection_snapshot(
+    ghostty_terminal_surface_t,
+    ghostty_terminal_surface_selection_snapshot_s*);
+
+// Returns the active screen's logical cursor-cell geometry in the current
+// presentation viewport without changing terminal state or waking the
+// renderer. Cursor mode visibility and blink phase do not affect this logical
+// position. Geometry is visible=false while the cursor is outside the current
+// viewport, including when the host is viewing scrollback above it.
+GHOSTTY_API ghostty_terminal_surface_result_e
+ghostty_terminal_surface_cursor_geometry(
+    ghostty_terminal_surface_t,
+    ghostty_terminal_surface_cell_geometry_s*);
+
+// Sets the composition text drawn over the cursor, as ghostty_surface_preedit
+// does for a surface. The text is UTF-8; a length of 0 clears it. This is
+// presentation only: it never invokes write_cb, never changes terminal
+// contents and leaves the selection to the caller. Invalid UTF-8 is invalid
+// input and keeps the previous text. If renderer notification fails, the new
+// text remains published; retry only ghostty_terminal_surface_terminal_changed.
+GHOSTTY_API ghostty_terminal_surface_result_e ghostty_terminal_surface_preedit(
+    ghostty_terminal_surface_t,
+    const char*,
+    uintptr_t);
+
+// The following local selection operations never route through terminal mouse
+// reporting and never invoke write_cb. Points are finite backing-pixel surface
+// coordinates. Points outside [0, width) x [0, height) are invalid; points in
+// padding use the surface's existing padding-to-grid conversion.
+//
+// With a valid surface and output pointer, the output is written on every
+// return, including invalid points, allocation failure, and renderer wake
+// failure. A wake failure occurs after the reported mutation was committed.
+// Do not replay that mutation: retry only
+// ghostty_terminal_surface_terminal_changed. A NULL surface or output pointer
+// is invalid and cannot provide an output snapshot.
+
+// Selects the canonical Ghostty word at the point. Words are consecutive runs
+// of boundary or non-boundary characters, so whitespace runs are selectable.
+// A valid unwritten cell clears any prior selection and succeeds with
+// active=false.
+GHOSTTY_API ghostty_terminal_surface_result_e
+ghostty_terminal_surface_select_word(
+    ghostty_terminal_surface_t,
+    double,
+    double,
+    ghostty_terminal_surface_selection_snapshot_s*);
+
+// Selects the configured or OSC 8 link at the point. A successful no-match
+// leaves the prior selection untouched, writes matched=false, and returns OK.
+// A match selects its exact visible span and writes matched=true. For OSC 8,
+// target contains the owned URI because it can differ from the selected text;
+// configured regex links leave target empty because their target is the
+// selected text. Release a non-NULL target exactly once with
+// ghostty_terminal_surface_free_text.
+//
+// With all required pointers valid, outputs are initialized on every return.
+// Invalid input and pre-commit failures leave matched=false and target empty.
+// Renderer notification can fail after the selection commits; that failure
+// also resets matched and target while snapshot still reports the committed
+// selection. Do not replay select_link: retry only terminal_changed.
+GHOSTTY_API ghostty_terminal_surface_result_e
+ghostty_terminal_surface_select_link(
+    ghostty_terminal_surface_t,
+    double,
+    double,
+    ghostty_terminal_surface_selection_snapshot_s*,
+    bool*,
+    ghostty_text_s*);
+
+// A caller-owned RGBA8 copy of a kitty graphics image. rgba holds
+// width*height*4 bytes; release it with ghostty_terminal_image_free.
+typedef struct {
+  uint32_t width;
+  uint32_t height;
+  uint8_t* rgba;
+  size_t rgba_len;
+} ghostty_terminal_image_s;
+
+// Copies the kitty image whose placement covers the point, in the same
+// coordinate space as ghostty_terminal_surface_select_link and following the
+// scrolled viewport. Overlapping placements resolve to the highest z, then
+// the most recently transmitted image. Unicode placeholder placements never
+// match. A miss returns OK with matched=false and a zeroed image. With valid
+// output pointers, outputs are initialized on every return.
+GHOSTTY_API ghostty_terminal_surface_result_e ghostty_terminal_surface_image_at(
+    ghostty_terminal_surface_t,
+    double x,
+    double y,
+    bool* out_matched,
+    ghostty_terminal_image_s* out_image);
+
+// The unicode placeholder cells of one kitty image that isn't stored, as the
+// smallest box of viewport cells holding them. tmux keeps a pane's placeholder
+// text but never its kitty uploads, so a pane recaptured after an upload was
+// lost (a pause, a relaunch) shows these cells blank.
+typedef struct {
+  uint32_t image_id;
+  uint32_t col;
+  uint32_t row;
+  uint32_t cols;
+  uint32_t rows;
+} ghostty_terminal_missing_image_s;
+
+// Writes up to capacity boxes to out, one per missing image id, top to bottom,
+// and how many there are to out_count. A count above capacity means some were
+// left out (past capacity, runs are counted unmerged). Rows and columns follow
+// the scrolled viewport, as ghostty_terminal_surface_read_viewport_rows does.
+// An image still uploading counts as stored. out may be NULL when capacity is
+// 0; out_count is 0 on every failure.
+GHOSTTY_API ghostty_terminal_surface_result_e
+ghostty_terminal_surface_missing_images(ghostty_terminal_surface_t,
+                                        ghostty_terminal_missing_image_s* out,
+                                        size_t capacity,
+                                        size_t* out_count);
+
+// Frees the pixels of an image from ghostty_terminal_surface_image_at and
+// zeroes it. NULL and zeroed images are ignored.
+GHOSTTY_API void ghostty_terminal_image_free(ghostty_terminal_image_s*);
+
+// Moves exactly one canonical endpoint. Crossing the other endpoint creates a
+// backwards selection without changing endpoint roles. With no active
+// selection this is invalid and writes an inactive snapshot.
+GHOSTTY_API ghostty_terminal_surface_result_e
+ghostty_terminal_surface_set_selection_endpoint(
+    ghostty_terminal_surface_t,
+    ghostty_terminal_surface_selection_endpoint_e,
+    double,
+    double,
+    ghostty_terminal_surface_selection_snapshot_s*);
+
+// Clears the canonical selection. Clearing an inactive selection is a
+// side-effect-free success and does not wake the renderer.
+GHOSTTY_API ghostty_terminal_surface_result_e
+ghostty_terminal_surface_clear_selection(
+    ghostty_terminal_surface_t,
+    ghostty_terminal_surface_selection_snapshot_s*);
+
+// Filter modifiers for native text translation. Pass the original unfiltered
+// modifiers in the following key event.
+GHOSTTY_API ghostty_input_mods_e
+ghostty_terminal_surface_key_translation_mods(
+    ghostty_terminal_surface_t,
+    ghostty_input_mods_e);
+
+// Host/global keybindings remain the host's responsibility. This operation
+// applies terminal keyboard modes, synchronously admits at most one complete
+// payload through write_cb, then applies accepted-key selection/viewport
+// effects. write_cb rejection, missing input, and unencodable keys do not
+// mutate presentation state.
+GHOSTTY_API ghostty_terminal_surface_input_result_e
+ghostty_terminal_surface_key(
+    ghostty_terminal_surface_t,
+    ghostty_input_key_s);
+
+// Already-committed text without a physical key event, such as software-
+// keyboard or IME output. Accepted nonempty length-delimited bytes are admitted
+// unchanged through exactly one write_cb invocation: no key encoding or paste
+// transformation is applied, and embedded NUL and control bytes are supported.
+// Physical keys must use terminal_surface_key so terminal keyboard protocols
+// are honored; clipboard paste must use terminal_surface_paste so paste modes
+// are honored. A NULL pointer is valid only when len is 0; empty input is
+// CONSUMED_NO_OUTPUT and does not invoke write_cb or mutate presentation state.
+// When the creation snapshot permits KAM and the terminal enables it, nonempty
+// input is also consumed without write_cb. Only accepted input applies the
+// configured selection-clear and keystroke scroll-to-bottom presentation
+// effects; unavailable or rejected input mutates nothing.
+GHOSTTY_API ghostty_terminal_surface_input_result_e
+ghostty_terminal_surface_input(
+    ghostty_terminal_surface_t,
+    const uint8_t*,
+    size_t);
+
+// Clipboard access and unsafe-paste confirmation remain host policy. Embedded
+// NUL is supported. Prefix, transformed body, and suffix are admitted through
+// exactly one write_cb invocation. A NULL pointer is valid only when len is 0;
+// empty paste is CONSUMED_NO_OUTPUT and does not invoke write_cb or mutate the
+// viewport.
+GHOSTTY_API ghostty_terminal_surface_input_result_e
+ghostty_terminal_surface_paste(
+    ghostty_terminal_surface_t,
+    const uint8_t*,
+    size_t);
+
+// Update the interaction pointer and modifiers used by remote mouse reporting,
+// scrolling, and local selection. When terminal mouse reporting is active,
+// motion is cell-deduplicated and the complete encoding is admitted through at
+// most one write_cb invocation.
+GHOSTTY_API ghostty_terminal_surface_input_result_e
+ghostty_terminal_surface_mouse_pos(
+    ghostty_terminal_surface_t,
+    double,
+    double,
+    ghostty_input_mods_e);
+
+// Remotely captured buttons are encoded through write_cb. Without capture,
+// only the left button is accepted and drives terminal text selection.
+GHOSTTY_API ghostty_terminal_surface_input_result_e
+ghostty_terminal_surface_mouse_button(
+    ghostty_terminal_surface_t,
+    ghostty_input_mouse_state_e,
+    ghostty_input_mouse_button_e,
+    ghostty_input_mods_e);
+
+// Negative deltas are down/left and positive deltas are up/right. Precise input
+// is accumulated until it reaches a cell, across a drag and its coast;
+// non-precision input follows Ghostty's platform wheel-tick behavior.
+// Alternate-screen cursor input and remote wheel reports each use at most one
+// complete write_cb payload.
+GHOSTTY_API ghostty_terminal_surface_input_result_e
+ghostty_terminal_surface_mouse_scroll(
+    ghostty_terminal_surface_t,
+    double,
+    double,
+    ghostty_input_scroll_mods_t);
+
+// A scroll gesture begins, such as a touch's drag: precise travel an earlier
+// gesture left short of a cell is dropped, so the first step needs a whole
+// cell of this gesture's own travel. A coast continues its drag's gesture.
+GHOSTTY_API void ghostty_terminal_surface_mouse_scroll_begin(
+    ghostty_terminal_surface_t);
+
+// The same scroll with the pointer at (x, y) and the keyboard modifiers given
+// after it, as ghostty_terminal_surface_mouse_pos takes them. Both become the
+// pointer's, but no motion is reported for the move: a touch scroll carries the
+// finger's cell in each wheel report without moving a pointer.
+GHOSTTY_API ghostty_terminal_surface_input_result_e
+ghostty_terminal_surface_mouse_scroll_at(
+    ghostty_terminal_surface_t,
+    double,
+    double,
+    ghostty_input_scroll_mods_t,
+    double,
+    double,
+    ghostty_input_mods_e);
+
+// Pressure is a local selection affordance only; it is never reported to a
+// terminal application.
+GHOSTTY_API ghostty_terminal_surface_input_result_e
+ghostty_terminal_surface_mouse_pressure(
+    ghostty_terminal_surface_t,
+    uint32_t,
+    double);
+
+// Copies the active selection through the terminal-surface allocator. SENT
+// means out contains owned text; CONSUMED_NO_OUTPUT means there is no selection.
+// Release a SENT result exactly once with terminal_surface_free_text before
+// freeing the owning terminal surface.
+GHOSTTY_API ghostty_terminal_surface_input_result_e
+ghostty_terminal_surface_read_selection(
+    ghostty_terminal_surface_t,
+    ghostty_text_s*);
+// Copies the rows of the terminal's viewport as plain text, one line per whole
+// row of the grid, through the terminal-surface allocator. The viewport is the
+// terminal's grid, which can be taller than what the surface draws while the
+// two are resized. Rows at the end that hold no written cells are left out;
+// written spaces are kept. SENT means out contains owned text; release it
+// exactly once with terminal_surface_free_text. CONSUMED_NO_OUTPUT means the
+// program is inside a synchronized update and the rows are half drawn.
+GHOSTTY_API ghostty_terminal_surface_input_result_e
+ghostty_terminal_surface_read_viewport_rows(
+    ghostty_terminal_surface_t,
+    ghostty_text_s*);
+// Copies count rows of the active screen as plain text, from row first_row
+// counted from the top of the history, as the scroll offset counts the
+// viewport's top (ghostty_terminal_surface_scrollbar_s.offset, or a frame's
+// remuxFrameRows scroll_offset), through the terminal-surface allocator, in the
+// format of ghostty_terminal_surface_read_viewport_rows: one line per whole
+// row, rows at the end that hold no written cells left out. A range past the
+// screen's end gives the rows there are, and one starting past it none. Rows
+// dropped off the top of a full scrollback move the numbering up while the
+// total stays, so a row read after that isn't the row of that number before
+// it. count is at most 512: more is INVALID_INPUT. SENT means out contains
+// owned text; release it exactly once with terminal_surface_free_text.
+// CONSUMED_NO_OUTPUT means the program is inside a synchronized update and the
+// rows are half drawn. For tests and diagnostics.
+GHOSTTY_API ghostty_terminal_surface_input_result_e
+ghostty_terminal_surface_read_screen_rows(
+    ghostty_terminal_surface_t,
+    uint64_t first_row,
+    uint32_t count,
+    ghostty_text_s*);
+GHOSTTY_API ghostty_terminal_surface_input_result_e
+ghostty_terminal_surface_free_text(
+    ghostty_terminal_surface_t,
+    ghostty_text_s*);
+
 #ifdef __cplusplus
 }
 #endif
