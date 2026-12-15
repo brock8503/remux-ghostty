@@ -2,10 +2,13 @@
 //! environment names what it needs, starts its own tmux server on a private
 //! socket, and kills it afterwards, also on failure.
 //!
-//! Both need:
+//! All need:
 //!
 //! - REMUX_TMUX_LIVE_BIN: the tmux binary, or a program that takes tmux's
 //!   arguments and runs one, in a container say.
+//!
+//! Resizes and pastes also need:
+//!
 //! - REMUX_TMUX_LIVE_DIR: a directory for the files the panes' programs
 //!   write, at the same path for those programs as for the test.
 //!
@@ -27,6 +30,13 @@
 //!
 //! - REMUX_TMUX_LIVE_PASTE_REPORT: the path of the report it writes, with
 //!   the commands the client wrote and the bytes each pane's program read.
+//!
+//! Border status: turning `pane-border-status` on and off resizes the pane
+//! with no layout change, and its mirror must follow tmux's size report. It
+//! also needs:
+//!
+//! - REMUX_TMUX_LIVE_BORDER_REPORT: the path of the report it writes, with
+//!   each step's rows and how long the mirror took to reach them.
 
 const std = @import("std");
 const arrayRepeat = @import("../array_repeat.zig").arrayRepeat;
@@ -1055,4 +1065,75 @@ test "tmux client pastes reach a real tmux's panes ahead of the input after them
     try live.print("mismatches={d} errors={d}", .{ live.mismatches, live.errors });
     try testing.expectEqual(0, live.mismatches);
     try testing.expectEqual(0, live.errors);
+}
+
+test "tmux client mirrors follow a border status line turned on and off" {
+    const bin = env("REMUX_TMUX_LIVE_BIN") orelse return error.SkipZigTest;
+    const report_path = env("REMUX_TMUX_LIVE_BORDER_REPORT") orelse return error.SkipZigTest;
+    var socket_buffer: [64]u8 = undefined;
+    var live: Live = .{
+        .bin = bin,
+        .gen = "",
+        .dir = "",
+        .socket = try std.fmt.bufPrint(&socket_buffer, "remux-border-{d}", .{std.c.getpid()}),
+        .env = .init(testing.allocator),
+        .report = try std.Io.Dir.createFileAbsolute(testing.io, report_path, .{}),
+    };
+    defer live.env.deinit();
+    defer live.report.close(testing.io);
+    try live.env.put("PATH", "/usr/bin:/bin");
+    try live.env.put("HOME", env("HOME") orelse "/");
+    try live.env.put("TERM", "xterm-256color");
+    try live.env.put("SHELL", "/bin/sh");
+    try live.tmux(&.{"kill-server"});
+    defer live.tmux(&.{"kill-server"}) catch {};
+    try live.tmux(&.{ "new-session", "-d", "-s", "s", "-x", "50", "-y", "41", "sleep 100000" });
+
+    var run: Run = .{
+        .live = &live,
+        .child = try std.process.spawn(testing.io, .{
+            .argv = &.{ live.bin, "-L", live.socket, "-f", "/dev/null", "-C", "attach", "-t", "s" },
+            .environ_map = &live.env,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        }),
+        .client = undefined,
+        .buffer = undefined,
+        .zoom = &.{},
+    };
+    defer run.child.kill(testing.io);
+    run.buffer = try testing.allocator.alloc(u8, 1 << 16);
+    run.client = try ControlClient.init(testing.io, testing.allocator, .{
+        .max_scrollback = 10_000,
+        .history_line_limit = 2_000,
+        .initial_client_size = .{ .columns = 50, .rows = 41 },
+    });
+    defer run.deinit();
+    try run.settle();
+    const pane = run.client.viewer.panes.get(0).?;
+    try testing.expectEqual(41, pane.terminal_owner.terminal.rows);
+    try testing.expect(!pane.bordered);
+
+    // tmux reports a pane's size to its subscribers once a second, so the
+    // mirror is given three.
+    const steps = [_]struct { value: []const u8, rows: usize, bordered: bool }{
+        .{ .value = "top", .rows = 40, .bordered = true },
+        .{ .value = "off", .rows = 41, .bordered = false },
+    };
+    for (steps) |step| {
+        try live.tmux(&.{ "set", "-w", "-t", "s:", "pane-border-status", step.value });
+        const height = try live.output(&.{ "display", "-p", "-t", "%0", "#{pane_height}" });
+        defer testing.allocator.free(height);
+        try testing.expectEqual(step.rows, try std.fmt.parseInt(usize, std.mem.trim(u8, height, " \n"), 10));
+        var waited: usize = 0;
+        while (waited < 3_000 and pane.terminal_owner.terminal.rows != step.rows) : (waited += 50) {
+            _ = try run.pump(50);
+        }
+        try live.print("border {s}: rows={d} after {d}ms bordered={}", .{
+            step.value, pane.terminal_owner.terminal.rows, waited, pane.bordered,
+        });
+        try testing.expectEqual(step.rows, pane.terminal_owner.terminal.rows);
+        try testing.expectEqual(step.bordered, pane.bordered);
+    }
 }
