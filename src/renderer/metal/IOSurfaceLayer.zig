@@ -145,14 +145,17 @@ pub fn setDisplayCallback(
     display_cb: DisplayCallback,
     display_ctx: ?*anyopaque,
 ) void {
-    self.layer.setInstanceVariable(
-        "display_cb",
-        objc.Object.fromId(@constCast(display_cb)),
-    );
-    self.layer.setInstanceVariable(
-        "display_ctx",
-        objc.Object.fromId(display_ctx),
-    );
+    // remux: the renderer thread sets the callback while Core Animation
+    // may call `display` on the main thread. Publish the context before
+    // the callback, and clear the callback before the context, so a
+    // display pass never sees a callback without its context.
+    if (display_cb != null) {
+        self.layer.setInstanceVariable("display_ctx", objc.Object.fromId(display_ctx));
+        self.layer.setInstanceVariable("display_cb", objc.Object.fromId(@constCast(display_cb)));
+    } else {
+        self.layer.setInstanceVariable("display_cb", objc.Object.fromId(@constCast(display_cb)));
+        self.layer.setInstanceVariable("display_ctx", objc.Object.fromId(display_ctx));
+    }
 }
 
 fn getSubclass() error{ObjCFailed}!objc.Class {
@@ -175,9 +178,12 @@ fn getSubclass() error{ObjCFailed}!objc.Class {
             const display_cb: DisplayCallback = @ptrFromInt(@intFromPtr(
                 self.getInstanceVariable("display_cb").value,
             ));
-            if (display_cb) |cb| cb(
-                @ptrCast(self.getInstanceVariable("display_ctx").value),
-            );
+            const cb = display_cb orelse return;
+            // remux: a pass between the two ivar writes of
+            // setDisplayCallback can see a callback with no context yet;
+            // drawing then would dereference a null renderer.
+            const ctx = self.getInstanceVariable("display_ctx").value orelse return;
+            cb(@ptrCast(ctx));
         }
     }.display);
 
@@ -200,4 +206,32 @@ fn getSubclass() error{ObjCFailed}!objc.Class {
     Subclass = subclass;
 
     return subclass;
+}
+
+var remux_test_display_calls: usize = 0;
+var remux_test_display_ctx: ?*anyopaque = null;
+fn remuxTestDisplay(ctx: ?*anyopaque) align(8) void {
+    remux_test_display_calls += 1;
+    remux_test_display_ctx = ctx;
+}
+
+test "remux: display skips a callback whose context is not set yet" {
+    var layer = try IOSurfaceLayer.init();
+    defer layer.release();
+    remux_test_display_calls = 0;
+
+    // The torn state a display pass can see mid-setDisplayCallback.
+    layer.layer.setInstanceVariable("display_cb", objc.Object.fromId(@constCast(@as(DisplayCallback, @ptrCast(&remuxTestDisplay)))));
+    layer.layer.msgSend(void, objc.sel("display"), .{});
+    try std.testing.expectEqual(@as(usize, 0), remux_test_display_calls);
+
+    var marker: u8 = 0;
+    layer.setDisplayCallback(@ptrCast(&remuxTestDisplay), @ptrCast(&marker));
+    layer.layer.msgSend(void, objc.sel("display"), .{});
+    try std.testing.expectEqual(@as(usize, 1), remux_test_display_calls);
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&marker)), remux_test_display_ctx);
+
+    layer.setDisplayCallback(null, null);
+    layer.layer.msgSend(void, objc.sel("display"), .{});
+    try std.testing.expectEqual(@as(usize, 1), remux_test_display_calls);
 }
