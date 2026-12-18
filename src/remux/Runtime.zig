@@ -34,6 +34,8 @@ pub const Options = struct {
     prediction: ?*const @import("predict.zig").Overlay = null,
     /// Guarded by `mutex`. See `renderer.State`.
     follow_limit: ?*@import("follow_limit.zig") = null,
+    /// Guarded by `mutex`. See `renderer.State`.
+    keep_place: ?*@import("keep_place.zig") = null,
     prepared_layout: *PreparedLayout,
     size: *rendererpkg.Size,
     event_sink: rendererpkg.EventSink,
@@ -129,6 +131,7 @@ pub fn init(self: *Runtime, opts: Options) !font.Metrics {
         .mutex = opts.mutex,
         .remux_prediction = opts.prediction,
         .remux_follow_limit = opts.follow_limit,
+        .remux_keep_place = opts.keep_place,
     };
     self.thread = try rendererpkg.Thread.init(
         opts.alloc,
