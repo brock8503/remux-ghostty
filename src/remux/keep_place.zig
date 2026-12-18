@@ -100,6 +100,11 @@ pub const Aim = enum {
     /// The scroll was to the bottom: the place is dropped, and the caller scrolls to the bottom of what is
     /// printed now, since the row asked for is in the numbering before the erase.
     bottom,
+
+    /// The scroll changed what the embedder reads or the renderer is waiting on, so the renderer is woken.
+    pub fn changes(self: Aim) bool {
+        return self != .none;
+    }
 };
 
 /// Takes over a place the terminal noted since the last look. A new one replaces a pending one: it is only noted
@@ -827,4 +832,11 @@ test "keep place: the rows read for a frame stay within the search's reach" {
     // So the count above the bottom decided.
     try testing.expectEqual(@as(usize, 990), h.aboveBottom());
     try h.expectTop("line 2601");
+}
+
+test "keep place: a scroll that moves a pending place or drops it at the bottom wakes the renderer" {
+    try testing.expect(Aim.moved.changes());
+    // Dropped, the held frame is taken now, not when the wait for the place would have ended.
+    try testing.expect(Aim.bottom.changes());
+    try testing.expect(!Aim.none.changes());
 }
