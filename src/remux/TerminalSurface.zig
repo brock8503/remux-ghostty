@@ -933,7 +933,12 @@ fn setFollowsOutput(shared: *Shared, value: bool) void {
 /// the ones on screen, so they are ignored until the place is put back or dropped, about 150 ms at most outside a
 /// synchronized update.
 fn placePendingLocked(self: *TerminalSurface) bool {
-    return self.shared.keep_place.reported(&self.shared.terminal) != null;
+    const term = &self.shared.terminal;
+    // Put back first when its rows have come or its wait is up, as a frame or a read of the scroll state would:
+    // with no frame taken since (the renderer paused, say), the pointer isn't ignored for longer than the place
+    // is really pending.
+    _ = self.shared.keep_place.frame(term, global.io(), &self.runtime.state.scroll_cell_offset);
+    return self.shared.keep_place.reported(term) != null;
 }
 
 fn normalizeAndSnapshotInteractionLocked(
@@ -1749,9 +1754,10 @@ fn scrollWithPointer(
                 self.shared.follow_limit.clear(term);
                 // With a place kept across an erase pending, the viewport is at the bottom of a history half
                 // printed: the rows scrolled are counted from the place, which moves. Down to the bottom the
-                // place goes, and the viewport is at the bottom already.
+                // place goes, and the viewport is at the bottom already. Either way the renderer is woken: a
+                // frame held back for the place is taken now it is gone.
                 const aimed = self.shared.keep_place.aimBy(term, terminal_delta);
-                if (aimed == .moved) {
+                if (aimed.changes()) {
                     changed = true;
                 } else if ((terminal_delta < 0 and scrollbar.offset > 0) or
                     (terminal_delta > 0 and scrollbar.offset < max_offset))
@@ -4865,4 +4871,35 @@ test "terminal surface keep place: presses, selection and hover are ignored whil
     try testing.expect(!state.place_pending);
     try surface.selectWord(75, 5, &snapshot);
     try testing.expect(snapshot.active);
+}
+
+test "terminal surface keep place: with the reprint in and no frame taken, the pointer is taken again" {
+    const testing = std.testing;
+    const shared = try Shared.init(testing.io, testing.allocator, .{
+        .cols = 20,
+        .rows = 3,
+        .max_scrollback_bytes = null,
+    });
+    defer shared.release();
+    var surface = testSurface(testing.allocator, shared, null);
+    defer surface.deinitInteraction();
+    surface.size.screen.width = 200;
+
+    testFeed(shared, keep_place_test_rows);
+    var state: InteractionState = undefined;
+    try surface.scrollToPosition(6, 0, &state);
+
+    // Erased and printed again, the update ended, and nothing has taken a frame or read the scroll state since:
+    // the place is put back for the pointer's own read, on the rows the next frame shows.
+    testFeed(shared, keep_place_test_erase ++ keep_place_test_rows ++ "\x1b[?2026l");
+    var snapshot: SelectionSnapshot = undefined;
+    try surface.selectWord(5, 5, &snapshot);
+    try testing.expect(snapshot.active);
+    const text = try surface.selectedText();
+    defer surface.freeSelectedText(text);
+    try testing.expectEqualStrings("r6", text);
+    state = surface.interactionState();
+    try testing.expect(!state.place_pending);
+    try testing.expectEqual(@as(usize, 6), state.scrollbar.offset);
+    try testing.expectEqual(@as(u32, 1), state.place_restores);
 }
