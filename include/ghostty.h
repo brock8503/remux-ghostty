@@ -1561,6 +1561,21 @@ typedef struct {
   ghostty_terminal_surface_scroll_route_e route;
   bool mouse_captured;
   bool has_selection;
+  // The viewport was up in the primary screen's history when a program erased
+  // that history (ESC[3J), and the rows it was on aren't printed again yet.
+  // While true, scrollbar is the one from before the erase, at the place kept,
+  // not the terminal's, whose viewport is at the bottom of what is printed so
+  // far; the renderer publishes no frame in that time, at most about 150 ms
+  // outside a synchronized update. A scroll to a position then moves the kept
+  // place, in the row numbering before the erase, and a scroll to the bottom
+  // row drops it.
+  bool place_pending;
+  // How many kept places were put back, wrapping. When it differs from the
+  // last value read, scrollbar is a restored one: the viewport is on the same
+  // rows, found by their text or else by their count above the bottom, in a
+  // history printed again whose total and offset may differ. A place dropped
+  // (no reprint came) leaves it unchanged and the viewport at the bottom.
+  uint32_t place_restores;
 } ghostty_terminal_surface_interaction_state_s;
 
 typedef enum {

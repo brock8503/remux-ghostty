@@ -541,6 +541,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// wakeup.
         kitty_animation_next_ms: ?u64 = null,
 
+        /// Remux: milliseconds until a frame held back for a kept place
+        /// (`remux/keep_place.zig`) is taken again; null when none is.
+        remux_keep_place_retry_ms: ?u64 = null,
+
         const HighlightTag = enum(u8) {
             search_match,
             search_match_selected,
@@ -1384,6 +1388,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         ///
         /// Must be called on the render thread.
         pub fn animationWake(self: *const Self) ?AnimationWake {
+            // Remux: a frame held back for a kept place is taken again
+            // when its wait is up, as nothing else may wake us for it.
+            if (self.remux_keep_place_retry_ms) |delay| {
+                return .{ .delay_ms = delay, .kind = .update };
+            }
+
             // Custom shaders animate by redrawing on a fixed cadence,
             // gated by configuration and focus.
             const shader_delay: ?u64 = shader: {
@@ -1670,6 +1680,19 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 state.lockDemand(global.io());
                 defer state.unlockDemand(global.io());
+
+                // Remux: a place kept across an erase of the history is put
+                // back before the frame is taken. While its rows aren't
+                // printed again yet the frame is held back, like one inside
+                // a synchronized update, and tried again after the wait.
+                // Inside a synchronized update it gives no wait: the check
+                // below holds the frame.
+                self.remux_keep_place_retry_ms = if (state.remux_keep_place) |place| place.frame(
+                    state.terminal,
+                    global.io(),
+                    &state.scroll_cell_offset,
+                ) else null;
+                if (self.remux_keep_place_retry_ms != null) return;
 
                 // If we're in a synchronized output state, we pause all rendering.
                 if (state.terminal.modes.get(.synchronized_output)) {

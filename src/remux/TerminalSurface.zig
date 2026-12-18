@@ -153,6 +153,11 @@ pub const InteractionState = struct {
     route: ScrollRoute,
     mouse_captured: bool,
     has_selection: bool,
+    /// The viewport's place is kept across an erase of the history and its rows aren't back yet
+    /// (`remux/keep_place.zig`): `scrollbar` is the one before the erase, at the place wanted.
+    place_pending: bool = false,
+    /// How many kept places were put back, wrapping. When it changes, `scrollbar` is a restored one.
+    place_restores: u32 = 0,
 };
 
 pub const SelectionEndpoint = enum(c_int) {
@@ -256,6 +261,7 @@ pub fn init(self: *TerminalSurface, opts: Options) !font.Metrics {
         .mutex = &shared.mutex,
         .prediction = &shared.prediction,
         .follow_limit = &shared.follow_limit,
+        .keep_place = &shared.keep_place,
         .prepared_layout = opts.prepared_layout,
         .size = &self.size,
         .event_sink = opts.event_sink,
@@ -330,6 +336,7 @@ fn deinitInteraction(self: *TerminalSurface) void {
     self.interaction = .{};
     // The limit was this surface's: a terminal outliving it, shown by another, follows its bottom.
     self.shared.follow_limit.clear(&self.shared.terminal);
+    self.shared.keep_place.cancel(&self.shared.terminal);
     self.shared.mutex.unlock(global.io());
 }
 
@@ -848,6 +855,22 @@ pub fn scrollToPosition(
     self.shared.mutex.lockUncancelable(global.io());
     // The embedder moves the viewport itself: a follow limit set for the place it showed goes.
     self.shared.follow_limit.clear(&self.shared.terminal);
+    // With a place kept across an erase still pending, the viewport's rows aren't there to scroll: the place
+    // moves instead, in the numbering before the erase the embedder still has, and the read below puts the
+    // viewport there if the rows have come. A scroll to the bottom drops the place and goes on as ever.
+    if (self.shared.keep_place.reported(&self.shared.terminal)) |pending| {
+        const wanted = normalizeScrollPosition(row, cell_offset, scrollbarMaxRow(.{
+            .total = pending.total,
+            .offset = pending.offset,
+            .len = pending.len,
+            .cell_offset = 0,
+        }));
+        if (self.shared.keep_place.aim(&self.shared.terminal, wanted.row, wanted.cell_offset)) {
+            out.* = self.normalizeAndSnapshotInteractionLocked();
+            self.shared.mutex.unlock(global.io());
+            return self.terminalChanged();
+        }
+    }
     const before = self.normalizeAndSnapshotInteractionLocked();
     const max_row = scrollbarMaxRow(before.scrollbar);
     const position = normalizeScrollPosition(row, cell_offset, max_row);
@@ -879,6 +902,8 @@ fn normalizeAndSnapshotInteractionLocked(
     self: *TerminalSurface,
 ) InteractionState {
     const term = &self.shared.terminal;
+    // A place kept across an erase is put back for this read as for the next frame, when its rows are there.
+    _ = self.shared.keep_place.frame(term, global.io(), &self.runtime.state.scroll_cell_offset);
     // A follow limit output went past stops the viewport for this read as for the next frame.
     if (self.shared.follow_limit.apply(term)) self.runtime.state.scroll_cell_offset = 0;
     const screen = term.screens.active;
@@ -893,13 +918,21 @@ fn normalizeAndSnapshotInteractionLocked(
     const mouse_captured = self.mouse_reporting and
         term.flags.mouse_event != .none;
 
+    const kept = self.shared.keep_place.reported(term);
     return .{
-        .scrollbar = .{
+        .scrollbar = if (kept) |place| .{
+            .total = place.total,
+            .offset = place.offset,
+            .len = place.len,
+            .cell_offset = place.cell_offset,
+        } else .{
             .total = scrollbar.total,
             .offset = scrollbar.offset,
             .len = scrollbar.len,
             .cell_offset = self.runtime.state.scroll_cell_offset,
         },
+        .place_pending = kept != null,
+        .place_restores = self.shared.keep_place.restores,
         .route = if (mouse_captured)
             .remote_mouse
         else if (term.screens.active_key == .alternate and
@@ -1668,6 +1701,7 @@ fn scrollWithPointer(
                 });
                 const terminal_delta = -y.delta;
                 self.shared.follow_limit.clear(term);
+                self.shared.keep_place.cancel(term);
                 if ((terminal_delta < 0 and scrollbar.offset > 0) or
                     (terminal_delta > 0 and scrollbar.offset < max_offset))
                 {
@@ -2251,6 +2285,7 @@ fn acceptedTyping(
     }
     if (self.scroll_to_bottom_on_keystroke) {
         self.shared.follow_limit.clear(&self.shared.terminal);
+        self.shared.keep_place.cancel(&self.shared.terminal);
         if (!screen.viewportIsBottom()) {
             self.shared.terminal.scrollViewport(.bottom);
             changed = true;
@@ -2269,6 +2304,7 @@ fn acceptedPaste(self: *TerminalSurface) void {
     var changed = false;
     self.shared.mutex.lockUncancelable(global.io());
     self.shared.follow_limit.clear(&self.shared.terminal);
+    self.shared.keep_place.cancel(&self.shared.terminal);
     if (!self.shared.terminal.screens.active.viewportIsBottom()) {
         self.shared.terminal.scrollViewport(.bottom);
         changed = true;
@@ -4617,4 +4653,57 @@ test "terminal surface follow limit stops the viewport for a read, and a scroll 
     testFeed(shared, "\r\na\r\nb");
     state = surface.interactionState();
     try testing.expectEqual(state.scrollbar.total - state.scrollbar.len, state.scrollbar.offset);
+}
+
+test "terminal surface keep place: the scroll state stays put across an erase, and a scroll while pending moves the place" {
+    const testing = std.testing;
+    const shared = try Shared.init(testing.io, testing.allocator, .{
+        .cols = 10,
+        .rows = 3,
+        .max_scrollback_bytes = null,
+    });
+    defer shared.release();
+    var surface = testSurface(testing.allocator, shared, null);
+    defer surface.deinitInteraction();
+    const rows = "r0\r\nr1\r\nr2\r\nr3\r\nr4\r\nr5\r\nr6\r\nr7\r\nr8\r\nr9\r\nr10\r\nr11";
+
+    testFeed(shared, rows);
+    var state: InteractionState = undefined;
+    try surface.scrollToPosition(6, 0.5, &state);
+    try testing.expectEqual(@as(usize, 6), state.scrollbar.offset);
+    try testing.expect(!state.place_pending);
+
+    // Erased inside a synchronized update: the state read is the one before the erase.
+    testFeed(shared, "\x1b[?2026h\x1b[H\x1b[2J\x1b[3J");
+    state = surface.interactionState();
+    try testing.expect(state.place_pending);
+    try testing.expectEqual(@as(usize, 6), state.scrollbar.offset);
+    try testing.expectEqual(@as(usize, 12), state.scrollbar.total);
+    try testing.expectEqual(@as(f64, 0.5), state.scrollbar.cell_offset);
+    try testing.expectEqual(@as(u32, 0), state.place_restores);
+
+    // A finger moves two rows up meanwhile: the place moves, and stays pending.
+    try surface.scrollToPosition(4, 0.25, &state);
+    try testing.expect(state.place_pending);
+    try testing.expectEqual(@as(usize, 4), state.scrollbar.offset);
+    try testing.expectEqual(@as(f64, 0.25), state.scrollbar.cell_offset);
+
+    // Printed again with a row more at the top: the place is the same rows, one further down.
+    testFeed(shared, "new\r\n" ++ rows ++ "\x1b[?2026l");
+    state = surface.interactionState();
+    try testing.expect(!state.place_pending);
+    try testing.expectEqual(@as(u32, 1), state.place_restores);
+    try testing.expectEqual(@as(usize, 5), state.scrollbar.offset);
+    try testing.expectEqual(@as(usize, 13), state.scrollbar.total);
+    try testing.expectEqual(@as(f64, 0.25), state.scrollbar.cell_offset);
+
+    // A scroll to the bottom while pending drops the place.
+    testFeed(shared, "\x1b[?2026h\x1b[H\x1b[2J\x1b[3J");
+    try surface.scrollToPosition(10, 0, &state);
+    try testing.expect(!state.place_pending);
+    testFeed(shared, rows ++ "\x1b[?2026l");
+    state = surface.interactionState();
+    try testing.expect(!state.place_pending);
+    try testing.expectEqual(state.scrollbar.total - state.scrollbar.len, state.scrollbar.offset);
+    try testing.expectEqual(@as(u32, 1), state.place_restores);
 }

@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 const Terminal = @import("../terminal/Terminal.zig");
 const predict = @import("predict.zig");
 const FollowLimit = @import("follow_limit.zig");
+const KeepPlace = @import("keep_place.zig");
 
 alloc: Allocator,
 ref_count: std.atomic.Value(usize),
@@ -22,6 +23,8 @@ terminal: Terminal,
 prediction: predict.Overlay = .{},
 /// The row the viewport stops at rather than follow the bottom past it (`FollowLimit`). Guarded by `mutex`.
 follow_limit: FollowLimit = .{},
+/// The viewport's place kept across an erase of the history (`KeepPlace`). Guarded by `mutex`.
+keep_place: KeepPlace = .{},
 
 pub const ClaimRendererError = error{RendererAlreadyClaimed};
 

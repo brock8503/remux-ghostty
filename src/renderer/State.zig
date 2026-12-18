@@ -11,6 +11,7 @@ const inputpkg = @import("../input.zig");
 const renderer = @import("../renderer.zig");
 const remux_predict = @import("../remux/predict.zig");
 const RemuxFollowLimit = @import("../remux/follow_limit.zig");
+const RemuxKeepPlace = @import("../remux/keep_place.zig");
 
 /// The mutex that must be held while reading any of the data in the
 /// members of this state. Note that the state itself is NOT protected
@@ -38,6 +39,10 @@ remux_prediction: ?*const remux_predict.Overlay = null,
 /// Remux: the row the viewport stops at rather than follow the bottom past it
 /// (`remux/follow_limit.zig`), applied as a frame is taken. Read under `mutex`.
 remux_follow_limit: ?*RemuxFollowLimit = null,
+
+/// Remux: the viewport's place kept across an erase of the history
+/// (`remux/keep_place.zig`), put back as a frame is taken. Read under `mutex`.
+remux_keep_place: ?*RemuxKeepPlace = null,
 
 /// Mouse state. This only contains state relevant to what renderers
 /// need about the mouse.

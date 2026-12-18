@@ -127,6 +127,8 @@ pub const InteractionState = extern struct {
     route: ScrollRoute,
     mouse_captured: bool,
     has_selection: bool,
+    place_pending: bool,
+    place_restores: u32,
 };
 
 pub const SelectionEndpoint = TerminalSurface.SelectionEndpoint;
@@ -235,6 +237,8 @@ fn interactionStateC(state: TerminalSurface.InteractionState) InteractionState {
         .route = state.route,
         .mouse_captured = state.mouse_captured,
         .has_selection = state.has_selection,
+        .place_pending = state.place_pending,
+        .place_restores = state.place_restores,
     };
 }
 

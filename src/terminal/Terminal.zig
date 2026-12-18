@@ -36,6 +36,7 @@ const style = @import("style.zig");
 const PageList = @import("PageList.zig");
 const Screen = @import("Screen.zig");
 const ScreenSet = @import("ScreenSet.zig");
+const ErasedPlace = @import("ErasedPlace.zig");
 const Page = pagepkg.Page;
 const Cell = pagepkg.Cell;
 const Row = pagepkg.Row;
@@ -82,6 +83,10 @@ previous_char: ?u21 = null,
 
 /// The modes that this terminal currently has active.
 modes: modespkg.ModeState = .{},
+
+/// Remux: where the primary screen's viewport was when the history under
+/// it was erased, for whoever shows the terminal to read and clear.
+erased_place: ?ErasedPlace = null,
 
 /// Terminal-level cursor state.
 cursor: Cursor = .{},
@@ -4688,7 +4693,12 @@ pub fn eraseDisplay(
             assert(!self.screens.active.cursor.pending_wrap);
         },
 
-        .scrollback => self.screens.active.eraseHistory(null),
+        .scrollback => {
+            // Remux: the viewport's place is noted before the erase
+            // drops its pin.
+            ErasedPlace.note(self);
+            self.screens.active.eraseHistory(null);
+        },
     }
 }
 
