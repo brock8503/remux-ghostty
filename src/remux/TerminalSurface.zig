@@ -219,6 +219,7 @@ pub fn init(self: *TerminalSurface, opts: Options) !font.Metrics {
 
     const shared = opts.shared.retain();
     errdefer shared.release();
+    setFollowsOutput(shared, opts.config.@"scroll-to-bottom".output);
 
     try shared.claimRenderer();
     errdefer shared.releaseRenderer();
@@ -302,6 +303,7 @@ pub fn updateConfig(
     self.vt_kam_allowed = opts.config.@"vt-kam-allowed";
     self.selection_clear_on_typing = opts.config.@"selection-clear-on-typing";
     self.scroll_to_bottom_on_keystroke = opts.config.@"scroll-to-bottom".keystroke;
+    setFollowsOutput(self.shared, opts.config.@"scroll-to-bottom".output);
     self.mouse_reporting = opts.config.@"mouse-reporting";
     self.explicit_padding = prepared.explicit_padding;
     self.padding_balance = prepared.padding_balance;
@@ -520,6 +522,11 @@ pub fn selectWord(
         self.shared.mutex.lockUncancelable(global.io());
         defer self.shared.mutex.unlock(global.io());
 
+        if (self.placePendingLocked()) {
+            out.* = self.selectionSnapshotLocked();
+            break :changed false;
+        }
+
         const pin = self.selectionPinLocked(x, y) catch |err| {
             out.* = self.selectionSnapshotLocked();
             return err;
@@ -559,6 +566,11 @@ pub fn selectLink(
     const changed = changed: {
         self.shared.mutex.lockUncancelable(global.io());
         defer self.shared.mutex.unlock(global.io());
+
+        if (self.placePendingLocked()) {
+            out.* = self.selectionSnapshotLocked();
+            break :changed false;
+        }
 
         const pin = self.selectionPinLocked(x, y) catch |err| {
             out.* = self.selectionSnapshotLocked();
@@ -792,6 +804,11 @@ pub fn setSelectionEndpoint(
         self.shared.mutex.lockUncancelable(global.io());
         defer self.shared.mutex.unlock(global.io());
 
+        if (self.placePendingLocked()) {
+            out.* = self.selectionSnapshotLocked();
+            break :changed false;
+        }
+
         const screen = self.shared.terminal.screens.active;
         var selection = screen.selection orelse {
             out.* = self.selectionSnapshotLocked();
@@ -857,7 +874,8 @@ pub fn scrollToPosition(
     self.shared.follow_limit.clear(&self.shared.terminal);
     // With a place kept across an erase still pending, the viewport's rows aren't there to scroll: the place
     // moves instead, in the numbering before the erase the embedder still has, and the read below puts the
-    // viewport there if the rows have come. A scroll to the bottom drops the place and goes on as ever.
+    // viewport there if the rows have come. A scroll to the bottom drops the place; its row is in the old
+    // numbering too, so the viewport goes to the bottom of what is printed now, not to that row.
     if (self.shared.keep_place.reported(&self.shared.terminal)) |pending| {
         const wanted = normalizeScrollPosition(row, cell_offset, scrollbarMaxRow(.{
             .total = pending.total,
@@ -865,7 +883,12 @@ pub fn scrollToPosition(
             .len = pending.len,
             .cell_offset = 0,
         }));
-        if (self.shared.keep_place.aim(&self.shared.terminal, wanted.row, wanted.cell_offset)) {
+        const aimed = self.shared.keep_place.aim(&self.shared.terminal, wanted.row, wanted.cell_offset);
+        if (aimed != .none) {
+            if (aimed == .bottom) {
+                self.shared.terminal.scrollViewport(.bottom);
+                self.runtime.state.scroll_cell_offset = 0;
+            }
             out.* = self.normalizeAndSnapshotInteractionLocked();
             self.shared.mutex.unlock(global.io());
             return self.terminalChanged();
@@ -896,6 +919,21 @@ pub fn setFollowLimit(self: *TerminalSurface, row: ?usize) !bool {
     self.shared.mutex.lockUncancelable(global.io());
     defer self.shared.mutex.unlock(global.io());
     return try self.shared.follow_limit.set(&self.shared.terminal, row);
+}
+
+/// With the renderer scrolling to the bottom on output, no place is kept across an erase: it would be undone.
+fn setFollowsOutput(shared: *Shared, value: bool) void {
+    shared.mutex.lockUncancelable(global.io());
+    defer shared.mutex.unlock(global.io());
+    shared.keep_place.setFollowsOutput(&shared.terminal, value);
+}
+
+/// A place kept across an erase is pending (`remux/keep_place.zig`): the viewport is at the bottom of a history
+/// half printed, whose rows no frame shows. A press, a selection or a hover would land on those rows rather than
+/// the ones on screen, so they are ignored until the place is put back or dropped, about 150 ms at most outside a
+/// synchronized update.
+fn placePendingLocked(self: *TerminalSurface) bool {
+    return self.shared.keep_place.reported(&self.shared.terminal) != null;
 }
 
 fn normalizeAndSnapshotInteractionLocked(
@@ -1017,6 +1055,7 @@ pub fn pointerPosition(
     var changed = false;
     var snapshot: ?PointerSnapshot = null;
     self.shared.mutex.lockUncancelable(global.io());
+    if (self.placePendingLocked()) return self.finishInteractionLocked(false, .not_accepted);
     const term = &self.shared.terminal;
     const pos: input.mouse_encode.Event.Pos = .{
         .x = @floatCast(x),
@@ -1095,6 +1134,10 @@ pub fn mouseButton(
     var reported_pressed = std.bit_set.Static(input.MouseButton.max + 1).empty;
 
     self.shared.mutex.lockUncancelable(global.io());
+    // A release still goes through, so a button pressed before the erase doesn't stay down.
+    if (state == .press and self.placePendingLocked()) {
+        return self.finishInteractionLocked(false, .not_accepted);
+    }
     const term = &self.shared.terminal;
     self.interaction.mods = mods.binding();
     if (self.remoteMouseLocked()) {
@@ -1231,6 +1274,9 @@ pub fn mousePressure(
 
     var changed = false;
     self.shared.mutex.lockUncancelable(global.io());
+    if (stage != .none and self.placePendingLocked()) {
+        return self.finishInteractionLocked(false, .not_accepted);
+    }
     const term = &self.shared.terminal;
     if (stage == .none) {
         self.interaction.pressure_stage = .none;
@@ -1701,8 +1747,13 @@ fn scrollWithPointer(
                 });
                 const terminal_delta = -y.delta;
                 self.shared.follow_limit.clear(term);
-                self.shared.keep_place.cancel(term);
-                if ((terminal_delta < 0 and scrollbar.offset > 0) or
+                // With a place kept across an erase pending, the viewport is at the bottom of a history half
+                // printed: the rows scrolled are counted from the place, which moves. Down to the bottom the
+                // place goes, and the viewport is at the bottom already.
+                const aimed = self.shared.keep_place.aimBy(term, terminal_delta);
+                if (aimed == .moved) {
+                    changed = true;
+                } else if ((terminal_delta < 0 and scrollbar.offset > 0) or
                     (terminal_delta > 0 and scrollbar.offset < max_offset))
                 {
                     term.scrollViewport(.{ .delta = terminal_delta });
@@ -4706,4 +4757,112 @@ test "terminal surface keep place: the scroll state stays put across an erase, a
     try testing.expect(!state.place_pending);
     try testing.expectEqual(state.scrollbar.total - state.scrollbar.len, state.scrollbar.offset);
     try testing.expectEqual(@as(u32, 1), state.place_restores);
+}
+
+const keep_place_test_rows = "r0\r\nr1\r\nr2\r\nr3\r\nr4\r\nr5\r\nr6\r\nr7\r\nr8\r\nr9\r\nr10\r\nr11";
+const keep_place_test_erase = "\x1b[?2026h\x1b[H\x1b[2J\x1b[3J";
+
+test "terminal surface keep place: a scroll to the old bottom while pending goes to the bottom of what is printed" {
+    const testing = std.testing;
+    const shared = try Shared.init(testing.io, testing.allocator, .{
+        .cols = 10,
+        .rows = 3,
+        .max_scrollback_bytes = null,
+    });
+    defer shared.release();
+    var surface = testSurface(testing.allocator, shared, null);
+    defer surface.deinitInteraction();
+
+    testFeed(shared, keep_place_test_rows);
+    var state: InteractionState = undefined;
+    try surface.scrollToPosition(6, 0, &state);
+
+    // Erased, and more printed again already than there was: the old bottom row, 9, is now up in the history.
+    testFeed(shared, keep_place_test_erase ++ keep_place_test_rows ++ "\r\n" ++ keep_place_test_rows);
+    try testing.expect(surface.interactionState().place_pending);
+    try surface.scrollToPosition(9, 0, &state);
+    try testing.expect(!state.place_pending);
+    try testing.expectEqual(state.scrollbar.total - state.scrollbar.len, state.scrollbar.offset);
+
+    // And the viewport follows the bottom on.
+    testFeed(shared, "\r\nmore\r\nrows\x1b[?2026l");
+    state = surface.interactionState();
+    try testing.expectEqual(@as(usize, 26), state.scrollbar.total);
+    try testing.expectEqual(state.scrollbar.total - state.scrollbar.len, state.scrollbar.offset);
+    try testing.expectEqual(@as(u32, 0), state.place_restores);
+}
+
+test "terminal surface keep place: a wheel scroll while pending moves the place, and drops it at the bottom" {
+    const testing = std.testing;
+    const shared = try Shared.init(testing.io, testing.allocator, .{
+        .cols = 10,
+        .rows = 3,
+        .max_scrollback_bytes = null,
+    });
+    defer shared.release();
+    var surface = testSurface(testing.allocator, shared, null);
+    defer surface.deinitInteraction();
+
+    testFeed(shared, keep_place_test_rows);
+    var state: InteractionState = undefined;
+    try surface.scrollToPosition(6, 0, &state);
+
+    // A notch up while pending: up from the place, not from the bottom the erase left the viewport at.
+    testFeed(shared, keep_place_test_erase);
+    _ = surface.scroll(0, 1, .{});
+    state = surface.interactionState();
+    try testing.expect(state.place_pending);
+    try testing.expect(state.scrollbar.offset < 6);
+    try testing.expect(state.scrollbar.offset >= 3);
+    const wanted = state.scrollbar.offset;
+    testFeed(shared, keep_place_test_rows ++ "\x1b[?2026l");
+    state = surface.interactionState();
+    try testing.expect(!state.place_pending);
+    try testing.expectEqual(wanted, state.scrollbar.offset);
+    try testing.expectEqual(@as(u32, 1), state.place_restores);
+
+    // Down past the old bottom while pending: the place goes and the viewport follows the bottom.
+    testFeed(shared, keep_place_test_erase);
+    _ = surface.scroll(0, -1, .{});
+    try testing.expect(surface.interactionState().place_pending);
+    _ = surface.scroll(0, -10, .{});
+    try testing.expect(!surface.interactionState().place_pending);
+    testFeed(shared, keep_place_test_rows ++ "\x1b[?2026l");
+    state = surface.interactionState();
+    try testing.expectEqual(state.scrollbar.total - state.scrollbar.len, state.scrollbar.offset);
+    try testing.expectEqual(@as(u32, 1), state.place_restores);
+}
+
+test "terminal surface keep place: presses, selection and hover are ignored while pending" {
+    const testing = std.testing;
+    const shared = try Shared.init(testing.io, testing.allocator, .{
+        .cols = 20,
+        .rows = 3,
+        .max_scrollback_bytes = null,
+    });
+    defer shared.release();
+    var surface = testSurface(testing.allocator, shared, null);
+    defer surface.deinitInteraction();
+    surface.size.screen.width = 200;
+
+    testFeed(shared, keep_place_test_rows);
+    var state: InteractionState = undefined;
+    try surface.scrollToPosition(6, 0, &state);
+
+    // The rows under the pointer are the bottom's, which no frame shows while the place is pending.
+    testFeed(shared, keep_place_test_erase ++ "hello world");
+    var snapshot: SelectionSnapshot = undefined;
+    try surface.selectWord(75, 5, &snapshot);
+    try testing.expect(!snapshot.active);
+    try testing.expectEqual(InputResult.not_accepted, surface.pointerPosition(75, 5, .{}));
+    try testing.expectEqual(InputResult.not_accepted, surface.mouseButton(.press, .left, .{}));
+    try testing.expectEqual(InputResult.not_accepted, surface.mousePressure(.deep, 1));
+    try testing.expect(!surface.selectionSnapshot().active);
+    try testing.expect(surface.interactionState().place_pending);
+
+    // Dropped, the same word selects.
+    try surface.scrollToPosition(9, 0, &state);
+    try testing.expect(!state.place_pending);
+    try surface.selectWord(75, 5, &snapshot);
+    try testing.expect(snapshot.active);
 }

@@ -30,6 +30,8 @@ key: [key_rows]u64 = @splat(0),
 key_len: usize = 0,
 /// The erase came inside a synchronized update, whose end says what is printed again is whole.
 in_update: bool,
+/// When the erase came, on the clock of `std.Io.Timestamp.now(io, .awake)`.
+at_ns: i96,
 
 /// Notes the viewport's place in `t.erased_place` as the history is about to be erased. Nothing is noted on the
 /// alternate screen or for a viewport at the bottom, and a place noted before stays in that case.
@@ -47,6 +49,7 @@ pub fn note(t: *Terminal) void {
         .offset = bar.offset,
         .len = bar.len,
         .in_update = t.modes.get(.synchronized_output),
+        .at_ns = std.Io.Timestamp.now(t.io(), .awake).nanoseconds,
     };
     const count = @min(key_rows, bar.len);
     var chars: usize = 0;
@@ -111,5 +114,6 @@ test "erased place: noted for a viewport up in the history, not for one at the b
     try testing.expectEqual(total, place.total);
     try testing.expectEqual(@as(usize, 3), place.key_len);
     try testing.expect(!place.in_update);
+    try testing.expect(place.at_ns <= std.Io.Timestamp.now(testing.io, .awake).nanoseconds);
     try testing.expect(t.screens.active.viewportIsBottom());
 }

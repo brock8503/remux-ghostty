@@ -11,7 +11,7 @@ const inputpkg = @import("../input.zig");
 const renderer = @import("../renderer.zig");
 const remux_predict = @import("../remux/predict.zig");
 const RemuxFollowLimit = @import("../remux/follow_limit.zig");
-const RemuxKeepPlace = @import("../remux/keep_place.zig");
+pub const RemuxKeepPlace = @import("../remux/keep_place.zig");
 
 /// The mutex that must be held while reading any of the data in the
 /// members of this state. Note that the state itself is NOT protected
