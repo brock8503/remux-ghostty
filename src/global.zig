@@ -64,6 +64,7 @@ pub fn init(opts: InitOpts) !void {
             .main, .tool => |m| m.environ,
             .c => |c| c.environ,
         },
+        .io_environ = null,
         .args = switch (opts) {
             .main, .tool => |m| m.args,
             // TODO: Using the C API from Windows is unsupported at this time.
@@ -240,8 +241,9 @@ pub fn deinit() void {
     // Release our tmp_dir_path if needed
     if (self.tmp_dir_path) |td| freeTmpDir(self.alloc, td);
 
-    // Release our I/O instance
+    // Release our I/O instance, and then the environment it was reading.
     self.io_impl.deinit();
+    if (self.io_environ) |v| v.block.deinit(self.alloc);
 
     if (self.gpa) |*value| {
         // We want to ensure that we deinit the GPA because this is
@@ -271,20 +273,63 @@ pub fn alloc() std.mem.Allocator {
 /// Helper to return either the state's environment, or one from testing.
 ///
 /// Asserts that the global state is initialized when not running as a test.
+///
+/// With libc (and not on Windows) this is a fresh view of the live process
+/// environment on every call, not the snapshot taken at init. Any `setenv`
+/// in the process, ours or a system framework's, may reallocate the libc
+/// `environ` array and free the old one, so a stored slice of it dangles.
+/// This does not write to the state, so it is safe to call from any thread
+/// (as far as reading `environ` ever is while another thread may set it).
 pub fn environ() std.process.Environ {
     if (builtin.is_test) return std.testing.environ;
 
+    assert(state != null);
+    return processEnviron();
+}
+
+/// True if the process environment is read from the live libc `environ` on
+/// each call to `environ` and `environMap`.
+const live_environ = builtin.link_libc and
+    builtin.target.os.tag != .windows and
+    std.process.Environ.Block == std.process.Environ.PosixBlock;
+
+comptime {
+    // The embedded builds (iOS and macOS, always with libc) must never fall
+    // back to the snapshot from init. See `environ`.
+    if (builtin.link_libc and builtin.target.os.tag.isDarwin()) assert(live_environ);
+}
+
+/// The process environment as `environ` returns it outside of tests: the
+/// live libc `environ` where we have one, the state's otherwise. The live
+/// path does not touch the state at all.
+fn processEnviron() std.process.Environ {
+    if (comptime live_environ) return environFromC(std.c.environ);
     return state.?.environ;
+}
+
+/// Builds an environment view over a C `environ` array, counting entries up
+/// to the null terminator. The view borrows the array: it is only valid
+/// until the next change to the environment, so take it fresh for each use
+/// and never store it.
+///
+/// This is pure. It reads nothing but the array it is given.
+pub fn environFromC(c_environ: [*:null]const ?[*:0]const u8) std.process.Environ {
+    comptime assert(std.process.Environ.Block == std.process.Environ.PosixBlock);
+    var len: usize = 0;
+    while (c_environ[len]) |_| : (len += 1) {}
+    return .{ .block = .{ .slice = c_environ[0..len :null] } };
 }
 
 /// Helper to create an environment map off of the state's environment, or one
 /// from testing. The map is created off of the state allocator.
 ///
+/// Like `environ`, this reads the live process environment where it can.
+///
 /// Asserts that the global state is initialized when not running as a test.
 pub fn environMap() !std.process.Environ.Map {
     if (builtin.is_test) return std.testing.environ.createMap(std.testing.allocator);
 
-    return state.?.environ.createMap(state.?.alloc);
+    return environ().createMap(state.?.alloc);
 }
 
 /// Re-synchronizes the global Environ (both the higher-level and I/O versions)
@@ -310,15 +355,33 @@ pub fn syncEnviron() void {
         else => {
             assert(builtin.link_libc);
             assert(!builtin.is_test);
-            const new_environ: std.process.Environ = .{ .block = .{ .slice = std.c.environ[0..env_len: {
-                var len: usize = 0;
-                while (std.c.environ[len]) |_| : (len += 1) {}
-                break :env_len len;
-            } :null] } };
-            state.?.environ = new_environ;
-            state.?.io_impl.environ = .{ .process_environ = new_environ };
+            const self = &state.?;
+            const new_environ = environFromC(std.c.environ);
+            self.environ = new_environ;
+
+            // The I/O implementation keeps its environment for as long as
+            // it lives and reads it lazily (to find PATH, and as the
+            // environment of a child spawned without a map), so it can not
+            // borrow the libc array, which the next `setenv` may free. Give
+            // it a copy we own. If we can not make one it gets no
+            // environment at all, which is safe: PATH takes its default.
+            const old_owned = self.io_environ;
+            self.io_environ = ownedEnviron(self.alloc, new_environ) catch null;
+            self.io_impl.environ = .{ .process_environ = self.io_environ orelse .empty };
+            self.io_impl.environ_initialized = self.io_environ == null;
+            if (old_owned) |v| v.block.deinit(self.alloc);
         },
     }
+}
+
+/// Copies an environment, the array and every string, into memory owned by
+/// the caller. Free it with `block.deinit`.
+fn ownedEnviron(
+    gpa: std.mem.Allocator,
+    env: std.process.Environ,
+) std.mem.Allocator.Error!std.process.Environ {
+    comptime assert(std.process.Environ.Block == std.process.Environ.PosixBlock);
+    return .{ .block = try env.createPosixBlock(gpa, .{}) };
 }
 
 /// Helper to return either the state's args, or one from testing.
@@ -381,6 +444,9 @@ pub const GlobalState = struct {
     gpa: ?GPA,
     alloc: std.mem.Allocator,
     environ: std.process.Environ,
+    /// The copy of the environment that `io_impl` reads, owned by us. Null
+    /// until `syncEnviron` makes it (and on Windows, always).
+    io_environ: ?std.process.Environ,
     args: std.process.Args,
     tmp_dir_path: ?[]const u8,
     action: ?cli.ghostty.Action,
@@ -444,3 +510,128 @@ pub const ResourceLimits = struct {
         if (self.nofile) |lim| internal_os.restoreMaxFiles(lim);
     }
 };
+
+/// A C-style environment array for tests: null-terminated, heap-allocated,
+/// and replaced by a new allocation when it grows, as libc `setenv` does.
+const TestCEnviron = struct {
+    entries: [:null]?[*:0]const u8,
+
+    fn init(gpa: std.mem.Allocator, vars: []const [*:0]const u8) !TestCEnviron {
+        const entries = try gpa.allocSentinel(?[*:0]const u8, vars.len, null);
+        for (vars, entries) |v, *entry| entry.* = v;
+        return .{ .entries = entries };
+    }
+
+    fn deinit(self: *TestCEnviron, gpa: std.mem.Allocator) void {
+        gpa.free(self.entries);
+    }
+
+    /// Adds a variable the way `setenv` does when the array is full: copy
+    /// to a new, larger allocation and free the old one.
+    fn setenv(self: *TestCEnviron, gpa: std.mem.Allocator, v: [*:0]const u8) !void {
+        const old = self.entries;
+        const new = try gpa.allocSentinel(?[*:0]const u8, old.len + 1, null);
+        @memcpy(new[0..old.len], old);
+        new[old.len] = v;
+        gpa.free(old);
+        self.entries = new;
+    }
+};
+
+test "global: environFromC reads the live array after setenv reallocates it" {
+    if (std.process.Environ.Block != std.process.Environ.PosixBlock) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    var c_env: TestCEnviron = try .init(gpa, &.{ "HOME=/home/test", "LANG=en_US.UTF-8" });
+    defer c_env.deinit(gpa);
+
+    // "Init": the view taken here is what a snapshot would hold on to.
+    const at_init = environFromC(c_env.entries.ptr);
+    const init_ptr = at_init.block.slice.ptr;
+    try testing.expectEqual(@as(usize, 2), at_init.block.slice.len);
+
+    // Something in the process sets a variable. The array moves and the
+    // old one is freed, so the view from init now dangles. We only compare
+    // its address from here on, we never read through it.
+    try c_env.setenv(gpa, "COREML_SAYS=hello");
+    try testing.expect(c_env.entries.ptr != init_ptr);
+
+    // A view taken now is of the new array, with the new length.
+    const live = environFromC(c_env.entries.ptr);
+    try testing.expect(live.block.slice.ptr == c_env.entries.ptr);
+    try testing.expect(live.block.slice.ptr != init_ptr);
+    try testing.expectEqual(@as(usize, 3), live.block.slice.len);
+    try testing.expectEqualStrings("/home/test", live.getPosix("HOME").?);
+    try testing.expect(live.containsUnemptyConstant("COREML_SAYS"));
+    try testing.expect(!live.containsUnemptyConstant("TERM_PROGRAM"));
+}
+
+test "global: environFromC getPosix finds a variable added after init" {
+    if (std.process.Environ.Block != std.process.Environ.PosixBlock) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    var c_env: TestCEnviron = try .init(gpa, &.{"HOME=/home/test"});
+    defer c_env.deinit(gpa);
+
+    try testing.expect(environFromC(c_env.entries.ptr).getPosix("TERM_PROGRAM") == null);
+
+    try c_env.setenv(gpa, "TERM_PROGRAM=ghostty");
+    try c_env.setenv(gpa, "EMPTY=");
+
+    const live = environFromC(c_env.entries.ptr);
+    try testing.expectEqualStrings("ghostty", live.getPosix("TERM_PROGRAM").?);
+    try testing.expectEqualStrings("", live.getPosix("EMPTY").?);
+    try testing.expectEqualStrings("/home/test", live.getPosix("HOME").?);
+    try testing.expect(live.getPosix("MISSING") == null);
+
+    var map = try live.createMap(gpa);
+    defer map.deinit();
+    try testing.expectEqualStrings("ghostty", map.get("TERM_PROGRAM").?);
+    try testing.expectEqual(@as(usize, 3), map.count());
+}
+
+test "global: environFromC of an empty array is empty" {
+    if (std.process.Environ.Block != std.process.Environ.PosixBlock) return error.SkipZigTest;
+    const empty: [0:null]?[*:0]const u8 = .{};
+    const view = environFromC(&empty);
+    try std.testing.expect(view.block.isEmpty());
+    try std.testing.expect(view.getPosix("HOME") == null);
+}
+
+test "global: the process environment is the live libc environ, not the state's" {
+    if (!builtin.link_libc or !builtin.target.os.tag.isDarwin()) return error.SkipZigTest;
+    const testing = std.testing;
+
+    // `environ` hands tests `std.testing.environ`, so this goes one level
+    // down, to what it returns in a real build.
+    try testing.expect(live_environ);
+    const live = processEnviron();
+    try testing.expect(@intFromPtr(live.block.slice.ptr) == @intFromPtr(std.c.environ));
+    var len: usize = 0;
+    while (std.c.environ[len]) |_| : (len += 1) {}
+    try testing.expectEqual(len, live.block.slice.len);
+}
+
+test "global: ownedEnviron outlives the array and strings it was copied from" {
+    if (std.process.Environ.Block != std.process.Environ.PosixBlock) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    const home = try gpa.dupeSentinel(u8, "HOME=/home/test", 0);
+    const path = try gpa.dupeSentinel(u8, "PATH=/bin:/usr/bin", 0);
+    var c_env: TestCEnviron = try .init(gpa, &.{ home.ptr, path.ptr });
+
+    const owned = try ownedEnviron(gpa, environFromC(c_env.entries.ptr));
+    defer owned.block.deinit(gpa);
+
+    // The source goes away entirely, as it may after a `setenv`.
+    c_env.deinit(gpa);
+    gpa.free(home);
+    gpa.free(path);
+
+    try testing.expectEqual(@as(usize, 2), owned.block.slice.len);
+    try testing.expectEqualStrings("/home/test", owned.getPosix("HOME").?);
+    try testing.expectEqualStrings("/bin:/usr/bin", owned.getPosix("PATH").?);
+}
