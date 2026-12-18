@@ -1566,9 +1566,15 @@ typedef struct {
   // While true, scrollbar is the one from before the erase, at the place kept,
   // not the terminal's, whose viewport is at the bottom of what is printed so
   // far; the renderer publishes no frame in that time, at most about 150 ms
-  // outside a synchronized update. A scroll to a position then moves the kept
-  // place, in the row numbering before the erase, and a scroll to the bottom
-  // row drops it.
+  // after the erase outside a synchronized update. A scroll to a position
+  // then moves the kept place, in the row numbering before the erase, and a
+  // wheel scroll moves it by its rows; a scroll to that numbering's bottom row
+  // drops it and goes to the bottom of what is printed. The rows under the
+  // pointer aren't the rows on screen in that time, so pointer_position, a
+  // mouse_button press, mouse_pressure, select_word, select_link and
+  // set_selection_endpoint do nothing: the first three return NOT_ACCEPTED and
+  // the selection calls leave the selection as it is. No place is kept, and
+  // this is never true, with scroll-to-bottom = output.
   bool place_pending;
   // How many kept places were put back, wrapping. When it differs from the
   // last value read, scrollbar is a restored one: the viewport is on the same

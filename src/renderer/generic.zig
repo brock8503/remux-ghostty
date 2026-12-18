@@ -541,9 +541,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// wakeup.
         kitty_animation_next_ms: ?u64 = null,
 
-        /// Remux: milliseconds until a frame held back for a kept place
+        /// Remux: when a frame held back for a kept place
         /// (`remux/keep_place.zig`) is taken again; null when none is.
-        remux_keep_place_retry_ms: ?u64 = null,
+        remux_keep_place_retry_ns: ?i96 = null,
 
         const HighlightTag = enum(u8) {
             search_match,
@@ -1390,8 +1390,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         pub fn animationWake(self: *const Self) ?AnimationWake {
             // Remux: a frame held back for a kept place is taken again
             // when its wait is up, as nothing else may wake us for it.
-            if (self.remux_keep_place_retry_ms) |delay| {
-                return .{ .delay_ms = delay, .kind = .update };
+            // The time is absolute: a wake armed again waits less.
+            if (self.remux_keep_place_retry_ns) |retry_ns| {
+                const now: std.Io.Timestamp = .now(global.io(), .awake);
+                return .{
+                    .delay_ms = renderer.State.RemuxKeepPlace.retryDelayMs(retry_ns, now.nanoseconds),
+                    .kind = .update,
+                };
             }
 
             // Custom shaders animate by redrawing on a fixed cadence,
@@ -1687,12 +1692,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // a synchronized update, and tried again after the wait.
                 // Inside a synchronized update it gives no wait: the check
                 // below holds the frame.
-                self.remux_keep_place_retry_ms = if (state.remux_keep_place) |place| place.frame(
+                self.remux_keep_place_retry_ns = if (state.remux_keep_place) |place| place.frame(
                     state.terminal,
                     global.io(),
                     &state.scroll_cell_offset,
                 ) else null;
-                if (self.remux_keep_place_retry_ms != null) return;
+                if (self.remux_keep_place_retry_ns != null) return;
 
                 // If we're in a synchronized output state, we pause all rendering.
                 if (state.terminal.modes.get(.synchronized_output)) {
