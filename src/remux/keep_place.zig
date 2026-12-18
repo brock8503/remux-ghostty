@@ -16,9 +16,12 @@
 //!   nearest where the place was, counted from the top or from the bottom.
 //! - With no such rows, the count of rows above the bottom decides, when the history is long enough for it: at
 //!   once when the erase came inside a synchronized update that has now ended, since the reprint is then whole;
-//!   otherwise once `wait_cap_ms` has passed since the erase. Before that, outside a synchronized update, the
+//!   otherwise once the history has stopped growing: no row was added for `wait_cap_ms`, counted from the erase
+//!   when none was added at all. A reprint outside a synchronized update can stream in for a second or two
+//!   (through tmux control mode the update's markers never reach us), and while its rows keep coming the
 //!   history is half printed and a count from its bottom means nothing, so only rows about as far from the top
-//!   as they were are taken for the place.
+//!   as they were are taken for the place. A history that never stops growing is taken for whole `wait_max_ms`
+//!   after the erase.
 //! - Until then the frame is held back (`frame` gives the wait), as inside a synchronized update, so the reprint
 //!   is never drawn at the bottom first. When the wait is up and the history is too short, the place is dropped
 //!   and the viewport stays where the erase left it, at the bottom.
@@ -44,9 +47,16 @@ const ErasedPlace = @import("../terminal/ErasedPlace.zig");
 const RowHashes = ErasedPlace.RowHashes;
 const key_rows = ErasedPlace.key_rows;
 
-/// How long after an erase outside a synchronized update frames are held back for its reprint. Counted from the
-/// erase itself, so nothing that wakes the renderer in between makes the wait longer.
+/// How long the history must have gone without a new row, after an erase outside a synchronized update, for its
+/// reprint to be taken for whole; frames are held back meanwhile. Counted from the erase itself until a row is
+/// added, so nothing that wakes the renderer in between makes the wait longer.
 pub const wait_cap_ms: u64 = 150;
+
+/// The longest a reprint outside a synchronized update is waited for, counted from the erase, however its
+/// history grows. A reprint of some 800 rows was measured to stream in over 1.5 to 2 s, so this leaves room for
+/// one somewhat longer; past it a program that prints without end (a build log after a `clear`) would hold the
+/// frames back, and the screen still, for as long as it ran.
+pub const wait_max_ms: u64 = 2500;
 
 /// How far either side of where the place was, counted from the top and from the bottom, the hashed rows are
 /// looked for: at most about 2048 rows read under the lock for a frame.
@@ -71,6 +81,11 @@ pub const Place = struct {
     /// The part of a row the viewport was scrolled by, taken from the renderer's state the first time the place is
     /// looked at, before anything resets it for a viewport at the bottom.
     cell_offset: ?f64 = null,
+    /// The rows there were at the last look outside a synchronized update, the screen's own to begin with, and
+    /// when a look last found more of them, the erase to begin with: the reprint is still coming while that is
+    /// less than `wait_cap_ms` ago. Rows are timed by the look that finds them, the nearest known under the lock.
+    seen_total: usize,
+    grew_ns: i96,
 };
 
 pub const Scrollbar = struct {
@@ -113,7 +128,12 @@ fn adopt(self: *KeepPlace, t: *Terminal) void {
     const erased = t.erased_place orelse return;
     t.erased_place = null;
     if (self.follows_output) return;
-    self.pending = .{ .erased = erased, .row = erased.offset };
+    self.pending = .{
+        .erased = erased,
+        .row = erased.offset,
+        .seen_total = erased.len,
+        .grew_ns = erased.at_ns,
+    };
 }
 
 /// Drops a pending place: the viewport was moved some other way.
@@ -206,10 +226,14 @@ pub fn resolve(self: *KeepPlace, t: *Terminal, now_ns: i96, cell_offset: *f64) O
     const max_row = bar.total -| bar.len;
     const old_max = erased.total - erased.len;
 
-    // The reprint is whole when the synchronized update it came in has ended, and taken for whole when the wait
-    // is up. Before that the history is still growing: only its top is where it will stay.
-    const waited_ms: u64 = @intCast(@max(0, @divTrunc(now_ns - erased.at_ns, std.time.ns_per_ms)));
-    const whole = erased.in_update or waited_ms >= wait_cap_ms;
+    // The reprint is whole when the synchronized update it came in has ended, and taken for whole when the
+    // history has been quiet for the wait, or at the longest wait. Before that the history is still growing:
+    // only its top is where it will stay.
+    if (bar.total > place.seen_total) place.grew_ns = now_ns;
+    place.seen_total = bar.total;
+    const waited_ms = msSince(erased.at_ns, now_ns);
+    const quiet_ms = msSince(place.grew_ns, now_ns);
+    const whole = erased.in_update or quiet_ms >= wait_cap_ms or waited_ms >= wait_max_ms;
 
     // By text: the rows hashed were at `offset`; the row wanted is as far from where they are now.
     if (erased.key_len > 0 and max_row > 0) find: {
@@ -238,10 +262,14 @@ pub fn resolve(self: *KeepPlace, t: *Terminal, now_ns: i96, cell_offset: *f64) O
     }
 
     // By count, once the reprint is whole.
-    if (!whole) return .{ .waiting = wait_cap_ms - waited_ms };
+    if (!whole) return .{ .waiting = @min(wait_cap_ms - quiet_ms, wait_max_ms - waited_ms) };
     const above = old_max - place.row;
     if (max_row < above) return self.drop();
     return self.restore(t, max_row - above, max_row, cell_offset);
+}
+
+fn msSince(from_ns: i96, now_ns: i96) u64 {
+    return @intCast(@max(0, @divTrunc(now_ns - from_ns, std.time.ns_per_ms)));
 }
 
 fn restore(self: *KeepPlace, t: *Terminal, row: usize, max_row: usize, cell_offset: *f64) Outcome {
@@ -468,11 +496,11 @@ test "keep place: a repaint split across feeds with no synchronized update holds
     h.feed(erase);
     try testing.expectEqual(Outcome{ .waiting = wait_cap_ms }, h.frameAt(1000));
     try h.lines(1, 100);
-    try testing.expectEqual(Outcome{ .waiting = wait_cap_ms - 8 }, h.frameAt(1008));
+    try testing.expectEqual(Outcome{ .waiting = wait_cap_ms }, h.frameAt(1008));
     // The rows are printed, with less than a screen below them: not yet a place a viewport can be.
     h.feed("\r\n");
     try h.lines(101, 125);
-    try testing.expectEqual(Outcome{ .waiting = wait_cap_ms - 16 }, h.frameAt(1016));
+    try testing.expectEqual(Outcome{ .waiting = wait_cap_ms }, h.frameAt(1016));
     try testing.expect(h.t.screens.active.viewportIsBottom());
     h.feed("\r\n");
     try h.lines(126, 200);
@@ -694,7 +722,7 @@ test "keep place: outside a synchronized update, a repeat of the top rows printe
     // Half printed again: the first block is there, where the count from the bottom of so far would look.
     h.feed(erase);
     try blockRows(&h, 0, 100);
-    try testing.expectEqual(Outcome{ .waiting = wait_cap_ms - 8 }, h.frameAt(8));
+    try testing.expectEqual(Outcome{ .waiting = wait_cap_ms }, h.frameAt(8));
     try testing.expect(h.t.screens.active.viewportIsBottom());
     h.feed("\r\n");
     try blockRows(&h, 100, 200);
@@ -704,7 +732,7 @@ test "keep place: outside a synchronized update, a repeat of the top rows printe
     try h.expectTop("alpha");
 }
 
-test "keep place: at the cap, rows moved by a reprint outside a synchronized update are found from the bottom" {
+test "keep place: once quiet, rows moved by a reprint outside a synchronized update are found from the bottom" {
     var h = try numbered();
     defer h.deinit();
     h.t.scrollViewport(.{ .row = 120 });
@@ -713,8 +741,9 @@ test "keep place: at the cap, rows moved by a reprint outside a synchronized upd
     for (0..40) |_| h.feed("earlier\r\n");
     try h.lines(1, 200);
     // The rows are back, 40 further down than a count from the top says: not taken before the reprint is whole.
-    try testing.expectEqual(Outcome{ .waiting = wait_cap_ms - 10 }, h.frameAt(10));
-    try testing.expectEqual(Outcome.restored, h.frameAt(150));
+    try testing.expectEqual(Outcome{ .waiting = wait_cap_ms }, h.frameAt(10));
+    try testing.expectEqual(Outcome{ .waiting = 1 }, h.frameAt(159));
+    try testing.expectEqual(Outcome.restored, h.frameAt(160));
     try h.expectTop("line 121");
     try testing.expectEqual(@as(usize, 160), h.offset());
 }
@@ -735,6 +764,91 @@ test "keep place: the cap is counted from the erase, whenever the first frame co
     h.clock_ms = 2000;
     h.feed(erase);
     try testing.expectEqual(Outcome.dropped, h.frameAt(2400));
+}
+
+test "keep place: a reprint streamed for longer than the quiet window is waited for until its rows are back" {
+    var h = try Harness.init(.{ .cols = 20, .rows = 10, .max_scrollback_bytes = null });
+    defer h.deinit();
+    try h.lines(1, 800);
+    h.t.scrollViewport(.{ .row = 452 });
+    h.cell_offset = 0.25;
+    try h.expectTop("line 453");
+
+    // 800 rows over 1200 ms, some every 50 ms, with no synchronized update: the place's rows come after 650 ms.
+    h.clock_ms = 1000;
+    h.feed(erase);
+    try testing.expectEqual(Outcome{ .waiting = wait_cap_ms }, h.frameAt(1000));
+    var printed: usize = 0;
+    var restored_at: ?i96 = null;
+    for (1..25) |step| {
+        const at: i96 = 1000 + 50 * @as(i96, @intCast(step));
+        const last = @min(800, step * 34);
+        if (printed > 0) h.feed("\r\n");
+        try h.lines(printed + 1, last);
+        printed = last;
+        switch (h.frameAt(at)) {
+            .waiting => |left| {
+                try testing.expect(restored_at == null);
+                try testing.expectEqual(@as(?u64, wait_cap_ms), left);
+                try testing.expect(h.t.screens.active.viewportIsBottom());
+            },
+            .restored => {
+                try testing.expect(restored_at == null);
+                restored_at = at;
+            },
+            .idle => try testing.expect(restored_at != null),
+            .dropped => return error.PlaceDropped,
+        }
+    }
+    // As soon as the rows and a screen below them were printed, well past the quiet window after the erase.
+    try testing.expectEqual(@as(?i96, 1700), restored_at);
+    try testing.expectEqual(@as(usize, 452), h.offset());
+    try h.expectTop("line 453");
+    try testing.expectEqual(@as(f64, 0.25), h.cell_offset);
+    try testing.expectEqual(@as(u32, 1), h.place.restores);
+}
+
+test "keep place: a reprint that stops short of the place is dropped once it has been quiet, not at the erase's cap" {
+    var h = try numbered();
+    defer h.deinit();
+    h.t.scrollViewport(.{ .row = 120 });
+
+    h.feed(erase);
+    try h.lines(1, 30);
+    try testing.expectEqual(Outcome{ .waiting = wait_cap_ms }, h.frameAt(50));
+    h.feed("\r\n");
+    try h.lines(31, 60);
+    try testing.expectEqual(Outcome{ .waiting = wait_cap_ms }, h.frameAt(100));
+    // Nothing more comes. 150 ms after the erase the history had grown 50 ms before: still waited for.
+    try testing.expectEqual(Outcome{ .waiting = 100 }, h.frameAt(150));
+    try testing.expectEqual(Outcome{ .waiting = 1 }, h.frameAt(249));
+    try testing.expectEqual(Outcome.dropped, h.frameAt(250));
+    try testing.expect(h.t.screens.active.viewportIsBottom());
+    try testing.expect(h.pending() == null);
+    try testing.expectEqual(@as(u32, 0), h.place.restores);
+}
+
+test "keep place: a reprint that never stops growing is decided at the longest wait" {
+    var h = try numbered();
+    defer h.deinit();
+    h.t.scrollViewport(.{ .row = 120 });
+
+    // Rows that aren't the place's, ten every 50 ms, without end.
+    h.clock_ms = 1000;
+    h.feed(erase);
+    var at: i96 = 1050;
+    while (at < 1000 + wait_max_ms) : (at += 50) {
+        for (0..10) |_| h.feed("other\r\n");
+        // Woken again within the quiet window, and never past the longest wait.
+        const left: u64 = @intCast(@min(wait_cap_ms, 1000 + wait_max_ms - at));
+        try testing.expectEqual(Outcome{ .waiting = left }, h.frameAt(at));
+        try testing.expectEqual(@as(?i96, (at + left) * ms), h.place.frameAt(&h.t, at * ms, &h.cell_offset));
+    }
+    for (0..10) |_| h.feed("other\r\n");
+    // Taken for whole though it grew just now: the count above the bottom decides.
+    try testing.expectEqual(Outcome.restored, h.frameAt(1000 + wait_max_ms));
+    try testing.expectEqual(@as(usize, 70), h.aboveBottom());
+    try testing.expect(h.pending() == null);
 }
 
 test "keep place: a frame held back says when to take it again, and none is held inside a synchronized update" {
